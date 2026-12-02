@@ -18,6 +18,7 @@ const (
 	Kind               = "Cellbox"
 	Finalizer          = "cellbox.jingyugao.github.io/cleanup"
 	OwnerLabel         = "cellbox.jingyugao.github.io/owner"
+	BoxIDLabel         = "cellbox.jingyugao.github.io/box-id"
 	ServingLabel       = "cellbox.jingyugao.github.io/serving"
 	TicketAnnotation   = "dev.gvisor.internal.recovery.ticket"
 	Gate               = "cellbox.jingyugao.github.io/prepared"

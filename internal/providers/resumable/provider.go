@@ -36,7 +36,7 @@ import (
 
 const name = "resumable-k8s-pod"
 const managedLabel = "cellbox.jingyugao.github.io/managed"
-const boxLabel = "cellbox.jingyugao.github.io/box-id"
+const boxLabel = api.BoxIDLabel
 
 var validBoxID = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
 var validImage = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$`)

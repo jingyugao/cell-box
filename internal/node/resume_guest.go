@@ -49,6 +49,9 @@ func (b *Backend) BindGuestIdentity(ctx context.Context, w *api.ResumablePod, p 
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if boxID := w.Labels[api.BoxIDLabel]; boxID != "" {
+		req.Header.Set(guestapi.BoxIDHeader, boxID)
+	}
 	transport := &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: resumeGuestTimeout}).DialContext}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: resumeGuestTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
