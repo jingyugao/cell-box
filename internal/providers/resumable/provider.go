@@ -138,6 +138,9 @@ func buildWanted(spec boxprovider.Spec) (*api.ResumablePod, error) {
 	if !validImage.MatchString(spec.Image) {
 		return nil, errors.New("immutable image repository@sha256:<digest> is required")
 	}
+	if host := spec.GuestBinaryHostPath; host != "" && !api.ValidGuestBinaryHostPath(host) {
+		return nil, errors.New("invalid Guest bootstrap path")
+	}
 	if host := spec.SharedReadOnlyHostPath; host != "" &&
 		(!path.IsAbs(host) || path.Clean(host) != host || host == "/" || len(host) > 4096 || strings.ContainsAny(host, "\x00\r\n")) {
 		return nil, errors.New("invalid sharedReadOnlyHostPath")
@@ -186,6 +189,9 @@ func buildWanted(spec boxprovider.Spec) (*api.ResumablePod, error) {
 			Capabilities: &core.Capabilities{Drop: []core.Capability{"ALL"}, Add: []core.Capability{"CHOWN", "SETUID", "SETGID", "FOWNER", "DAC_OVERRIDE"}}},
 		ReadinessProbe: &core.Probe{ProbeHandler: core.ProbeHandler{TCPSocket: &core.TCPSocketAction{Port: intstr.FromInt32(guestapi.Port)}}, PeriodSeconds: 1},
 	}
+	if spec.Config.Env[guestapi.WorkloadReleasesEnv] != "" {
+		container.SecurityContext.Capabilities.Add = append(container.SecurityContext.Capabilities.Add, "KILL")
+	}
 	servicePorts := []core.ServicePort{{Name: "guest", Port: guestapi.Port, TargetPort: intstr.FromInt32(guestapi.Port), Protocol: core.ProtocolTCP}}
 	if spec.HTTPPort != 0 {
 		if spec.HTTPPort < 1 || spec.HTTPPort > 65535 || spec.HTTPPort == guestapi.Port {
@@ -198,7 +204,7 @@ func buildWanted(spec boxprovider.Spec) (*api.ResumablePod, error) {
 		TypeMeta:   meta.TypeMeta{APIVersion: api.GroupVersion.String(), Kind: api.Kind},
 		ObjectMeta: meta.ObjectMeta{Name: crname, Namespace: spec.Namespace, Labels: map[string]string{managedLabel: "true", boxLabel: spec.BoxID}},
 		Spec: api.Spec{NodeName: spec.NodeName, DesiredState: "Running", Container: container,
-			SharedReadOnlyHostPath: spec.SharedReadOnlyHostPath, DebugReadOnlyHostPath: spec.DebugReadOnlyHostPath,
+			GuestBinaryHostPath: spec.GuestBinaryHostPath, SharedReadOnlyHostPath: spec.SharedReadOnlyHostPath, DebugReadOnlyHostPath: spec.DebugReadOnlyHostPath,
 			DebugReadWriteHostPath: spec.DebugReadWriteHostPath, PersistentHome: spec.PersistentHome, HomeVolumeUID: spec.HomeVolumeUID, Mounts: append([]api.VolumeMount(nil), spec.Mounts...),
 			ServicePorts: servicePorts},
 	}
@@ -258,7 +264,7 @@ func (p *Provider) Create(ctx context.Context, spec boxprovider.Spec) (boxprovid
 }
 
 func matchExisting(actual, wanted *api.ResumablePod) error {
-	if actual.UID == "" || actual.DeletionTimestamp != nil || actual.Labels[managedLabel] != "true" || actual.Labels[boxLabel] != wanted.Labels[boxLabel] || actual.Annotations[inventory.Annotation] != wanted.Annotations[inventory.Annotation] || actual.Annotations[api.GuestIdentityAnnotation] != wanted.Annotations[api.GuestIdentityAnnotation] || actual.Labels[inventory.ClientLabel] != wanted.Labels[inventory.ClientLabel] || actual.Spec.NodeName != wanted.Spec.NodeName || actual.Spec.SharedReadOnlyHostPath != wanted.Spec.SharedReadOnlyHostPath || actual.Spec.DebugReadOnlyHostPath != wanted.Spec.DebugReadOnlyHostPath || actual.Spec.DebugReadWriteHostPath != wanted.Spec.DebugReadWriteHostPath || actual.Spec.PersistentHome != wanted.Spec.PersistentHome || actual.Spec.HomeVolumeUID != wanted.Spec.HomeVolumeUID || !apiequality.Semantic.DeepEqual(actual.Spec.Mounts, wanted.Spec.Mounts) || !apiequality.Semantic.DeepEqual(actual.Spec.Container, wanted.Spec.Container) || !apiequality.Semantic.DeepEqual(actual.Spec.ServicePorts, wanted.Spec.ServicePorts) {
+	if actual.UID == "" || actual.DeletionTimestamp != nil || actual.Labels[managedLabel] != "true" || actual.Labels[boxLabel] != wanted.Labels[boxLabel] || actual.Annotations[inventory.Annotation] != wanted.Annotations[inventory.Annotation] || actual.Annotations[api.GuestIdentityAnnotation] != wanted.Annotations[api.GuestIdentityAnnotation] || actual.Labels[inventory.ClientLabel] != wanted.Labels[inventory.ClientLabel] || actual.Spec.NodeName != wanted.Spec.NodeName || actual.Spec.GuestBinaryHostPath != wanted.Spec.GuestBinaryHostPath || actual.Spec.SharedReadOnlyHostPath != wanted.Spec.SharedReadOnlyHostPath || actual.Spec.DebugReadOnlyHostPath != wanted.Spec.DebugReadOnlyHostPath || actual.Spec.DebugReadWriteHostPath != wanted.Spec.DebugReadWriteHostPath || actual.Spec.PersistentHome != wanted.Spec.PersistentHome || actual.Spec.HomeVolumeUID != wanted.Spec.HomeVolumeUID || !apiequality.Semantic.DeepEqual(actual.Spec.Mounts, wanted.Spec.Mounts) || !apiequality.Semantic.DeepEqual(actual.Spec.Container, wanted.Spec.Container) || !apiequality.Semantic.DeepEqual(actual.Spec.ServicePorts, wanted.Spec.ServicePorts) {
 		return fmt.Errorf("ResumablePod %s already exists with different ownership or immutable profile", actual.Name)
 	}
 	return nil

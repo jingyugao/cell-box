@@ -79,6 +79,12 @@ func SpecFingerprint(w *ResumablePod) string {
 			Mounts []VolumeMount
 		}{b, w.Spec.Mounts})
 	}
+	if w.Spec.GuestBinaryHostPath != "" {
+		b, _ = json.Marshal(struct {
+			Legacy              json.RawMessage
+			GuestBinaryHostPath string
+		}{b, w.Spec.GuestBinaryHostPath})
+	}
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }

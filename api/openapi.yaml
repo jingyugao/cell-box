@@ -414,6 +414,20 @@ components:
         rootDebug:
           type: boolean
           description: Admitted tools run as debug UID/GID zero and can read agent-owned private workspace files without permission changes.
+        mountedGuest:
+          type: boolean
+          description: The node-published Guest is mounted into the source image.
+        mountedWorkloadSetup:
+          type: boolean
+          description: The profile installs a protected setup entry from the selected workload release before starting the agent.
+        mountedReleaseTools:
+          type: boolean
+          description: Supports profile-admitted protected executables from a read-only workload release.
+        platformReleases:
+          type: boolean
+          description: Independent per-Box platform tools on the shared read-only mount.
+        workloadReleases:
+          type: boolean
         sharedDirectory:
           type: boolean
           description: A profile-owned shared directory is mounted read-only at /var/lib/cellbox/shared.
@@ -1472,6 +1486,29 @@ paths:
         "200": { description: Application HTTP response }
         default:
           $ref: '#/components/responses/Error'
+  /v1/boxes/{id}/workload:
+    put:
+      operationId: updateBoxWorkload
+      description: Start the selected mounted revision as the Box workload. An already running matching revision is reused.
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [revision]
+              additionalProperties: false
+              properties:
+                revision: { type: string, pattern: '^[0-9a-f]{64}$' }
+      responses:
+        "204": { description: Workload process started or already running }
+        default:
+          $ref: '#/components/responses/Error'
   /v1/boxes/{id}/execs:
     post:
       description: result.execId identifies the execution. Outcome may be unknown
@@ -2067,7 +2104,7 @@ paths:
       summary: List template revisions
     post:
       operationId: buildTemplateRevision
-      description: Queues a BuildKit operation using a resolved immutable base image. The build command executes inside the image build, and runCommand is applied when creating a sandbox. Each submission creates an independent build operation. No Kubernetes APIs are queried by this endpoint.
+      description: Queues a revision from a resolved immutable base image. Mounted Guest profiles use the source digest directly and reject buildCommand. Other build-capable profiles can prepare a derived image. Each submission creates an independent operation.
       parameters:
       - in: path
         name: id

@@ -86,6 +86,9 @@ func NewContext(parent context.Context, config Config, providers map[string]boxp
 		return nil, err
 	}
 	for _, p := range config.Profiles {
+		if p.MountGuest && p.GuestBinaryHostPath == "" {
+			return nil, fmt.Errorf("profile %s has no published Guest bootstrap", p.ID)
+		}
 		if providers[p.Provider] == nil {
 			return nil, fmt.Errorf("provider %s is not configured", p.Provider)
 		}
@@ -241,7 +244,12 @@ func profileCapabilities(p Profile) Capabilities {
 		c.ProtectedTools = len(p.Guest.Tools) > 0
 		c.CredentialBatch = true
 		c.RootDebug = p.Guest.Debug.UID == 0 && p.Guest.Debug.GID == 0
+		c.MountedGuest = p.GuestBinaryHostPath != ""
 		c.SharedDirectory = p.SharedReadOnlyHostPath != ""
+		c.WorkloadReleases = c.SharedDirectory && p.Guest.Env[guestapi.WorkloadReleasesEnv] != ""
+		c.MountedWorkloadSetup = c.WorkloadReleases && p.Guest.Env[guestapi.WorkloadSetupEnv] == "true"
+		c.PlatformReleases = c.WorkloadReleases && p.Guest.Env[guestapi.PlatformReleasesEnv] != ""
+		c.MountedReleaseTools = c.WorkloadReleases && p.AutoTrustImportedImages && p.Guest.Env[guestapi.ReleaseToolsEnv] != ""
 		c.PersistentHome = p.PersistentHome
 		c.MountedToolRuntime = c.SharedDirectory && c.ProtectedTools && c.RootDebug && slices.Contains(p.MountedToolRuntimeImages, p.Image)
 		c.MountedDebugHome = c.MountedToolRuntime && p.DebugReadWriteHostPath == path.Join(p.SharedReadOnlyHostPath, "runtime/debug-homes") && slices.Contains(p.DebugHomeImages, p.Image)
@@ -487,7 +495,7 @@ func runtimeSpec(b boxRecord) boxprovider.Spec {
 	if b.Box.HTTPService != nil {
 		httpPort = b.Box.HTTPService.Port
 	}
-	return boxprovider.Spec{HTTPPort: httpPort, Inventory: metadata, Mounts: b.VolumeMounts, HomeVolumeUID: b.HomeVolumeUID, BoxID: b.Box.ID, Image: b.Profile.Image, Config: config, GuestIdentity: b.GuestIdentity, CPU: b.Profile.CPU, MemoryMiB: b.Profile.MemoryMiB, Namespace: b.Profile.Namespace, NodeName: b.Profile.NodeName, SharedReadOnlyHostPath: b.Profile.SharedReadOnlyHostPath, DebugReadOnlyHostPath: b.Profile.DebugReadOnlyHostPath, DebugReadWriteHostPath: b.Profile.DebugReadWriteHostPath, PersistentHome: b.Profile.PersistentHome, Staged: b.Staged}
+	return boxprovider.Spec{HTTPPort: httpPort, Inventory: metadata, Mounts: b.VolumeMounts, HomeVolumeUID: b.HomeVolumeUID, BoxID: b.Box.ID, Image: b.Profile.Image, Config: config, GuestIdentity: b.GuestIdentity, CPU: b.Profile.CPU, MemoryMiB: b.Profile.MemoryMiB, Namespace: b.Profile.Namespace, NodeName: b.Profile.NodeName, GuestBinaryHostPath: b.Profile.GuestBinaryHostPath, SharedReadOnlyHostPath: b.Profile.SharedReadOnlyHostPath, DebugReadOnlyHostPath: b.Profile.DebugReadOnlyHostPath, DebugReadWriteHostPath: b.Profile.DebugReadWriteHostPath, PersistentHome: b.Profile.PersistentHome, Staged: b.Staged}
 }
 func (s *Service) rawBox(id string) (boxRecord, error) {
 	return s.store.BoxRecord(id)

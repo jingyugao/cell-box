@@ -216,6 +216,9 @@ func newRuntime(kube *rest.Config, options nodeOptions, readDesired func(context
 func serveUnified(parent context.Context, config service.Config, dockerBinary string, kube *rest.Config, options nodeOptions) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
+	if err := publishProfileGuests(config.Profiles, options.nodeBase()); err != nil {
+		return err
+	}
 	providers := map[string]boxprovider.Provider{}
 	var mgr manager.Manager
 	var backend *node.Backend

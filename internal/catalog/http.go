@@ -358,7 +358,11 @@ func (m *Manager) submitBuild(r *http.Request) (any, int, error) {
 		return nil, 0, failure("INVALID_REQUEST", "Invalid resolved profile")
 	}
 	localRunsc := profileUsesLocalRunsc(profile.Snapshot)
-	if b, ok := m.config.Builder.(*imageBuilder); ok && b.options.Address == "" && (!localRunsc || in.BuildCommand != "") {
+	mountedGuest := profileUsesMountedGuest(profile.Snapshot)
+	if mountedGuest && in.BuildCommand != "" {
+		return nil, 0, failure("INVALID_REQUEST", "Mounted Guest profiles import immutable source images and do not accept buildCommand")
+	}
+	if b, ok := m.config.Builder.(*imageBuilder); ok && b.options.Address == "" && !mountedGuest && (!localRunsc || in.BuildCommand != "") {
 		return nil, 0, failure("UNSUPPORTED_CAPABILITY", "Image building is not configured")
 	}
 	if in.WarmSlots == nil {

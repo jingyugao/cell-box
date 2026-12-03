@@ -17,6 +17,12 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/registry"
+	"github.com/google/go-containerregistry/pkg/v1/empty"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 )
 
 type fakeBuilder struct {
@@ -717,5 +723,57 @@ func TestCatalogRevisionInsertFailureTerminatesOperationAndKeepsImage(t *testing
 	}
 	if current.StableRevisionID != "" {
 		t.Fatalf("failed build changed stable target to %q", current.StableRevisionID)
+	}
+}
+
+func TestMountedGuestImportsSourceWithoutBuildKit(t *testing.T) {
+	registryServer := httptest.NewServer(registry.New())
+	defer registryServer.Close()
+	host := strings.TrimPrefix(registryServer.URL, "http://")
+	tag, err := name.NewTag(host+"/user/node:dev", name.Insecure)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	config, err := empty.Image.ConfigFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.OS, config.Architecture = "linux", "amd64"
+	source, err := mutate.ConfigFile(empty.Image, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Write(tag, source); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := json.Marshal(map[string]any{
+		"provider": "resumable-k8s-pod", "mountGuest": true,
+		"guestBinaryHostPath": "/var/lib/cellbox/guest-bootstrap/" + strings.Repeat("a", 64) + "/cellbox-container-agent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	builder := &imageBuilder{insecure: host}
+	input := BuildInput{BuildRequest: BuildRequest{
+		BaseImage: tag.Name(), Platform: "linux/amd64",
+		RunCommand: "docker run --entrypoint /opt/cellbox/bin/cellbox-container-agent " + tag.Name() + " mounted-workload",
+	}, Profile: Profile{Snapshot: snapshot}}
+	result, err := builder.Build(t.Context(), input, io.Discard, func(stage string) error {
+		if stage == "building" {
+			t.Fatal("import entered BuildKit stage")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := source.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := tag.Context().Name() + "@" + digest.String()
+	if result.Image != expected || result.ResolvedBaseImage != expected {
+		t.Fatalf("import changed image: %+v, want %s", result, expected)
 	}
 }

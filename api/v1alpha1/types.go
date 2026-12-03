@@ -67,6 +67,7 @@ type Spec struct {
 	WaitPorts []int `json:"waitPorts,omitempty"`
 	// Container is immutable. The controller owns optional directory mounts.
 	Container              core.Container     `json:"container"`
+	GuestBinaryHostPath    string             `json:"guestBinaryHostPath,omitempty"`
 	SharedReadOnlyHostPath string             `json:"sharedReadOnlyHostPath,omitempty"`
 	DebugReadOnlyHostPath  string             `json:"debugReadOnlyHostPath,omitempty"`
 	DebugReadWriteHostPath string             `json:"debugReadWriteHostPath,omitempty"`
