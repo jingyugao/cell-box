@@ -29,6 +29,7 @@ type Spec struct {
 	MemoryMiB              int64   // Optional memory limit; zero leaves it unset.
 	NodeName               string
 	Namespace              string
+	GuestBinaryHostPath    string
 	SharedReadOnlyHostPath string
 	DebugReadOnlyHostPath  string
 	DebugReadWriteHostPath string

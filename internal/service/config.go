@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/json"
 	"fmt"
+	api "github.com/jingyugao/cell-box/api/v1alpha1"
 	"github.com/jingyugao/cell-box/internal/guestapi"
 	"github.com/jingyugao/cell-box/internal/image"
 	"github.com/jingyugao/cell-box/internal/objectstorage"
@@ -61,7 +62,7 @@ func (c *Config) Validate() error {
 	if c.StartupTimeoutSeconds < 1 || c.StartupTimeoutSeconds > 600 {
 		return fmt.Errorf("startupTimeoutSeconds must be 1..600")
 	}
-	if c.ImageBuild != (ImageBuildConfig{}) {
+	if c.ImageBuild.Address != "" || c.ImageBuild.Repository != "" || c.ImageBuild.GuestBinary != "" || c.ImageBuild.BuildctlBinary != "" {
 		if !strings.HasPrefix(c.ImageBuild.Address, "unix:///") || !image.ValidRepository(c.ImageBuild.Repository) || c.ImageBuild.GuestBinary == "" {
 			return fmt.Errorf("imageBuild requires a Unix BuildKit address, registry repository, and guest binary")
 		}
@@ -82,6 +83,12 @@ func (c *Config) Validate() error {
 		profiles[p.ID] = true
 		if p.Provider != "docker" && p.Provider != "resumable-k8s-pod" && p.Provider != "local-runsc" {
 			return fmt.Errorf("profile %s has unknown provider", p.ID)
+		}
+		if p.MountGuest && p.Provider != "resumable-k8s-pod" {
+			return fmt.Errorf("profile %s mountGuest requires the Kubernetes provider", p.ID)
+		}
+		if p.GuestBinaryHostPath != "" && (!p.MountGuest || !api.ValidGuestBinaryHostPath(p.GuestBinaryHostPath)) {
+			return fmt.Errorf("profile %s has an invalid Guest bootstrap path", p.ID)
 		}
 		// New resumable Boxes always persist HOME. Stored immutable profiles are
 		// decoded separately, so pre-upgrade Boxes retain their original layout.
@@ -121,6 +128,24 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("one Cellbox instance manages one node and namespace; profiles must share that location")
 			}
 			node, namespace = p.NodeName, p.Namespace
+		}
+		if key := p.Guest.Env[guestapi.GuestUpdateKeyEnv]; key != "" {
+			if p.SharedReadOnlyHostPath == "" {
+				return fmt.Errorf("Guest updates require the shared read-only mount")
+			}
+			if _, err := guestapi.GuestUpdateKey(key); err != nil {
+				return fmt.Errorf("profile %s: %w", p.ID, err)
+			}
+		}
+		if root := p.Guest.Env[guestapi.PlatformReleasesEnv]; root != "" &&
+			(p.Guest.Env[guestapi.WorkloadReleasesEnv] == "" || !strings.HasPrefix(root, api.SharedMountPath+"/") || path.Clean(root) != root) {
+			return fmt.Errorf("platform releases require a directory on the shared workload mount")
+		}
+		if p.Guest.Env[guestapi.ReleaseToolsEnv] != "" && p.Guest.Env[guestapi.WorkloadReleasesEnv] == "" {
+			return fmt.Errorf("release tools require mounted workloads")
+		}
+		if p.Guest.Env[guestapi.WorkloadReleasesEnv] != "" && p.SharedReadOnlyHostPath == "" {
+			return fmt.Errorf("workload releases require the shared read-only mount")
 		}
 		if p.SharedReadOnlyHostPath != "" {
 			if (p.Provider != "resumable-k8s-pod" && p.Provider != "local-runsc") || !path.IsAbs(p.SharedReadOnlyHostPath) ||

@@ -22,6 +22,30 @@ import (
 	"time"
 )
 
+func TestMountedGuestBootstrapAffectsPodAndWarmPool(t *testing.T) {
+	_, _, w := fixture(t)
+	legacyHash := api.WarmSpecFingerprint(w)
+	w.Spec.Container.Command = []string{api.GuestBinaryMountPath}
+	w.Spec.GuestBinaryHostPath = "/var/lib/cellbox/guest-bootstrap/" + strings.Repeat("a", 64) + "/cellbox-container-agent"
+	w.Status.SpecHash = fingerprint(w)
+	if err := validate(w); err != nil {
+		t.Fatal(err)
+	}
+	volumes, mounts := hostVolumes(w), hostMounts(w)
+	if len(volumes) != 1 || volumes[0].HostPath == nil || volumes[0].HostPath.Path != w.Spec.GuestBinaryHostPath ||
+		volumes[0].HostPath.Type == nil || *volumes[0].HostPath.Type != core.HostPathFile {
+		t.Fatalf("expected a pinned host file: %+v", volumes)
+	}
+	if len(mounts) != 1 || mounts[0].Name != volumes[0].Name || mounts[0].MountPath != api.GuestBinaryMountPath || !mounts[0].ReadOnly {
+		t.Fatalf("expected the read-only bootstrap mount: %+v", mounts)
+	}
+	hash := api.WarmSpecFingerprint(w)
+	w.Spec.GuestBinaryHostPath = strings.Replace(w.Spec.GuestBinaryHostPath, strings.Repeat("a", 64), strings.Repeat("b", 64), 1)
+	if hash == legacyHash || hash == api.WarmSpecFingerprint(w) {
+		t.Fatal("warm pool must distinguish the pinned Guest binary")
+	}
+}
+
 func TestSharedDirectoryMountAdmissionAndFingerprint(t *testing.T) {
 	_, _, w := fixture(t)
 	legacyHash := fingerprint(w)

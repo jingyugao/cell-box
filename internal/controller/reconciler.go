@@ -178,6 +178,10 @@ func hostVolumes(w *api.ResumablePod, nodeBases ...string) []core.Volume {
 		nodeBase = nodeBases[0]
 	}
 	volumes := debugHostVolumes(w)
+	if host := w.Spec.GuestBinaryHostPath; host != "" {
+		file := core.HostPathFile
+		volumes = append(volumes, core.Volume{Name: "guest-bootstrap", VolumeSource: core.VolumeSource{HostPath: &core.HostPathVolumeSource{Path: host, Type: &file}}})
+	}
 	for i, mount := range workloadMounts(w) {
 		home, _ := homevolume.Path(nodeBase, mount.UID) // validate checks each volume UID first.
 		directory := core.HostPathDirectory
@@ -191,6 +195,9 @@ func hostVolumes(w *api.ResumablePod, nodeBases ...string) []core.Volume {
 }
 func hostMounts(w *api.ResumablePod) []core.VolumeMount {
 	mounts := debugHostMounts(w)
+	if w.Spec.GuestBinaryHostPath != "" {
+		mounts = append(mounts, core.VolumeMount{Name: "guest-bootstrap", MountPath: api.GuestBinaryMountPath, ReadOnly: true})
+	}
 	for i, mount := range workloadMounts(w) {
 		mounts = append(mounts, core.VolumeMount{Name: mountVolumeName(mount, i), MountPath: mount.MountPath, ReadOnly: mount.ReadOnly})
 	}
@@ -275,6 +282,9 @@ func validate(w *api.ResumablePod, nodeBases ...string) error {
 	}
 	if c.Name == "" || c.Image == "" {
 		return fmt.Errorf("container name/image required")
+	}
+	if host := w.Spec.GuestBinaryHostPath; host != "" && (!api.ValidGuestBinaryHostPath(host) || len(c.Command) != 1 || c.Command[0] != api.GuestBinaryMountPath) {
+		return fmt.Errorf("invalid Guest bootstrap mount or container entrypoint")
 	}
 	if host := w.Spec.SharedReadOnlyHostPath; host != "" &&
 		(!path.IsAbs(host) || path.Clean(host) != host || host == "/" || len(host) > 4096 || strings.ContainsAny(host, "\x00\r\n")) {

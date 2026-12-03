@@ -401,6 +401,19 @@ func TestIdleCheckDoesNotGateExecAndToolArguments(t *testing.T) {
 		t.Fatalf("busy quiesce: %d", got)
 	}
 	s.busy = 0
+	// During a handoff the supervisor can still have a command on the old worker.
+	quiesce := httptest.NewRequest("POST", "/v1/quiesce", nil)
+	quiesce.Header.Set(workerBusyHeader, "1")
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, quiesce)
+	if w.Code != 204 {
+		t.Fatalf("public header overrode the idle check: %d", w.Code)
+	}
+	w = httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, quiesce.WithContext(context.WithValue(quiesce.Context(), pendingWorkKey{}, true)))
+	if w.Code != 409 {
+		t.Fatalf("draining command was missed during handoff: %d", w.Code)
+	}
 	if got := request(s.Handler(), "POST", "/v1/quiesce", nil).Code; got != 204 {
 		t.Fatalf("quiesce: %d", got)
 	}
@@ -723,5 +736,44 @@ func TestGuestIsBoundOnceThroughTheIdentityEndpoint(t *testing.T) {
 	}
 	if w := call("GET", "/healthz", "guest-2", ""); w.Code != http.StatusConflict || w.Header().Get(guestapi.InstanceMismatchHeader) != "true" {
 		t.Fatalf("another Box's request after binding: %d %v", w.Code, w.Header())
+	}
+}
+
+func TestIndependentPlatformSelection(t *testing.T) {
+	root := t.TempDir()
+	platform := filepath.Join(root, "platform")
+	harness := filepath.Join(root, "harness-runtime")
+	h := strings.Repeat("a", 64)
+	p1, p2 := strings.Repeat("b", 64), strings.Repeat("c", 64)
+	for _, dir := range []string{filepath.Join(platform, "boxes"), filepath.Join(harness, "boxes"), filepath.Join(harness, "versions", h)} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(harness, "versions", h, "launch"), []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(harness, "boxes", "box-one"), []byte(h), 0644); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{boxID: "box-one", revision: h, cfg: guestapi.Config{Env: map[string]string{
+		guestapi.WorkloadReleasesEnv: harness, guestapi.PlatformReleasesEnv: platform,
+	}}}
+	for _, version := range []string{p1, p2} {
+		pin := filepath.Join(platform, "boxes", "box-one")
+		if err := os.Symlink("../versions/"+version, pin+".next"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(pin+".next", pin); err != nil {
+			t.Fatal(err)
+		}
+		directory, revision, err := s.toolRelease()
+		if err != nil || directory != platform || revision != version {
+			t.Fatalf("tool selection %q %q: %v", directory, revision, err)
+		}
+		cfg, revision, err := s.selectedWorkload()
+		if err != nil || revision != h || cfg.Env[guestapi.BoxIDEnv] != s.boxID {
+			t.Fatalf("workload selection %q: %v", revision, err)
+		}
 	}
 }

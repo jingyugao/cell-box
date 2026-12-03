@@ -40,6 +40,14 @@ func profileUsesLocalRunsc(snapshot json.RawMessage) bool {
 	return json.Unmarshal(snapshot, &profile) == nil && profile.Provider == "local-runsc"
 }
 
+func profileUsesMountedGuest(snapshot json.RawMessage) bool {
+	var profile struct {
+		MountGuest          bool   `json:"mountGuest"`
+		GuestBinaryHostPath string `json:"guestBinaryHostPath"`
+	}
+	return json.Unmarshal(snapshot, &profile) == nil && profile.MountGuest && profile.GuestBinaryHostPath != ""
+}
+
 func (b *imageBuilder) Build(ctx context.Context, in BuildInput, log io.Writer, stage func(string) error) (out BuildResult, err error) {
 	if err = stage("resolving"); err != nil {
 		return out, err
@@ -67,6 +75,13 @@ func (b *imageBuilder) Build(ctx context.Context, in BuildInput, log io.Writer, 
 	}
 	out = BuildResult{ResolvedBaseImage: resolved.Source, Command: resolved.Command, Env: resolved.Env, WorkingDir: resolved.WorkingDir}
 	fmt.Fprintf(log, "Resolved base image: %s\n", resolved.Source)
+	if profileUsesMountedGuest(in.Profile.Snapshot) {
+		if in.BuildCommand != "" {
+			return out, errors.New("mounted Guest profiles import immutable source images")
+		}
+		out.Image = resolved.Source
+		return out, nil
+	}
 	if profileUsesLocalRunsc(in.Profile.Snapshot) {
 		// Standalone runsc can use a prebuilt immutable image without any
 		// BuildKit service. When a buildCommand is supplied, use the same
@@ -202,8 +217,8 @@ func (m *Manager) executeBuild(ctx context.Context, client string, op Operation,
 	result, buildErr := m.config.Builder.Build(ctx, in, log, func(stage string) error { return m.stage(client, op.ID, stage) })
 	var snapshot json.RawMessage
 	if buildErr == nil {
-		if profileUsesLocalRunsc(in.Profile.Snapshot) && in.BuildCommand == "" && result.Image != result.ResolvedBaseImage {
-			buildErr = errors.New("local-runsc revisions without buildCommand must use the resolved source image")
+		if (profileUsesMountedGuest(in.Profile.Snapshot) || profileUsesLocalRunsc(in.Profile.Snapshot) && in.BuildCommand == "") && result.Image != result.ResolvedBaseImage {
+			buildErr = errors.New("revisions without an image build must use the resolved source image")
 		}
 		if buildErr == nil && !validBuildImage(result.Image, in.Profile.Snapshot) {
 			buildErr = errors.New("builder did not return an immutable registry image")

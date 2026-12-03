@@ -28,6 +28,17 @@ type compiledTool struct {
 }
 
 func validateConfig(c guestapi.Config) (map[string]compiledTool, error) {
+	for _, key := range []string{guestapi.WorkloadReleasesEnv, guestapi.PlatformReleasesEnv} {
+		if dir := c.Env[key]; dir != "" && (!strings.HasPrefix(dir, "/var/lib/cellbox/shared/") || filepath.Clean(dir) != dir || strings.ContainsRune(dir, 0)) {
+			return nil, errors.New("release directory must be in the read-only shared mount")
+		}
+	}
+	if c.Env[guestapi.PlatformReleasesEnv] != "" && c.Env[guestapi.WorkloadReleasesEnv] == "" {
+		return nil, errors.New("independent platform tools require mounted workloads")
+	}
+	if setup := c.Env[guestapi.WorkloadSetupEnv]; setup != "" && (setup != "true" || c.Env[guestapi.WorkloadReleasesEnv] == "") {
+		return nil, errors.New("workload setup requires a mounted workload release")
+	}
 	for slot, source := range c.CredentialSources {
 		if !namePattern.MatchString(slot) || !strings.HasPrefix(source, "/var/lib/cellbox/shared/") || filepath.Clean(source) != source || strings.ContainsRune(source, 0) {
 			return nil, errors.New("credential sources must name slots and clean absolute files in the shared mount")

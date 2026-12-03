@@ -131,10 +131,10 @@ spec:
             - /opt/cellbox/bin/cellbox-container-agent
             - --buildctl
             - /opt/cellbox/bin/buildctl
+            {{- end }}
             {{- if and .Values.buildkit.registryHTTP .Values.buildkit.registryHost }}
             - --image-insecure-registry
             - {{ .Values.buildkit.registryHost | quote }}
-            {{- end }}
             {{- end }}
           env:
             - name: NODE_NAME
