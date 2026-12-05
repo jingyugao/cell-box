@@ -1,8 +1,10 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +13,105 @@ import (
 
 	"github.com/jingyugao/cell-box/internal/boxprovider"
 )
+
+type idleHTTPTestProvider struct {
+	*fakeCoreProvider
+	suspended chan struct{}
+}
+
+func (p *idleHTTPTestProvider) ActionTransition(context.Context, boxprovider.Handle, string, string, string) error {
+	p.suspended <- struct{}{}
+	return errors.New("stop test operation after observing admission")
+}
+
+func TestExternalHTTPIdleSuspendFencesNewActivity(t *testing.T) {
+	f := newCoreFixture(t)
+	guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/quiesce" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer guest.Close()
+	p := &idleHTTPTestProvider{fakeCoreProvider: &fakeCoreProvider{guestURL: guest.URL, created: true}, suspended: make(chan struct{}, 4)}
+	f.service.providers["resumable-k8s-pod"] = p
+	profile := f.config.Profiles[0]
+	profile.Provider = "resumable-k8s-pod"
+	b := boxRecord{
+		Box: Box{ID: "external-idle", Phase: "running", Generation: 3,
+			HTTPService: &HTTPService{Port: 8080, IdleTimeoutSeconds: 1}},
+		ClientID: "client-a", Profile: profile,
+	}
+	ctx := context.Background()
+	lastActivity := time.Now().UTC().Add(-time.Minute)
+	if err := f.service.store.Write(ctx, func(tx *storeTx) error {
+		if err := tx.PutBox(b); err != nil {
+			return err
+		}
+		return tx.touchHTTPService(b, lastActivity)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	call := func(method, path string, body []byte) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, "/v1/boxes/"+b.Box.ID+path, bytes.NewReader(body))
+		w := httptest.NewRecorder()
+		f.service.Handler().ServeHTTP(w, r)
+		return w
+	}
+	suspend := func(generation uint64, activity time.Time, want int, code string) {
+		t.Helper()
+		body, err := json.Marshal(map[string]any{"expectedGeneration": generation, "lastActivityAt": activity})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := call(http.MethodPost, "/http-service:suspend", body)
+		wantStatus(t, w.Code, want, w.Body.Bytes())
+		if code != "" {
+			got := decodeResponse[struct {
+				Error APIError `json:"error"`
+			}](t, w.Body.Bytes())
+			if got.Error.Code != code {
+				t.Fatalf("suspend error %q, want %q", got.Error.Code, code)
+			}
+		}
+	}
+
+	suspend(3, lastActivity, http.StatusConflict, "CONFLICT")
+	patch := call(http.MethodPatch, "/http-service", []byte(`{"externalIdle":true}`))
+	wantStatus(t, patch.Code, http.StatusNoContent, patch.Body.Bytes())
+	status := call(http.MethodGet, "/http-service", nil)
+	wantStatus(t, status.Code, http.StatusOK, status.Body.Bytes())
+	view := decodeResponse[HTTPServiceStatus](t, status.Body.Bytes())
+	if view.Phase != "running" || view.Generation != 3 || !view.Configuration.ExternalIdle || !view.LastActivityAt.Equal(lastActivity) {
+		t.Fatalf("invalid idle status %+v", view)
+	}
+	if err := f.service.addHTTPRequest(ctx, b.ClientID, b.Box.ID, "active"); err != nil {
+		t.Fatal(err)
+	}
+	suspend(3, view.LastActivityAt, http.StatusConflict, "BUSY")
+	if err := f.service.releaseHTTPRequest(ctx, b.ClientID, b.Box.ID, "active", false); err != nil {
+		t.Fatal(err)
+	}
+	newActivity := lastActivity.Add(2 * time.Second)
+	if err := f.service.store.Write(ctx, func(tx *storeTx) error { return tx.touchHTTPService(b, newActivity) }); err != nil {
+		t.Fatal(err)
+	}
+	suspend(3, view.LastActivityAt, http.StatusConflict, "BUSY")
+	suspend(2, newActivity, http.StatusConflict, "STALE_GENERATION")
+	select {
+	case <-p.suspended:
+		t.Fatal("a rejected request reached the runtime")
+	default:
+	}
+	suspend(3, newActivity, http.StatusAccepted, "")
+	select {
+	case <-p.suspended:
+	case <-time.After(time.Second):
+		t.Fatal("the accepted suspend did not reach the runtime")
+	}
+}
 
 func TestResumeHTTPReturnsAcceptedAndSecondPendingRequestIsBusy(t *testing.T) {
 	f := newCoreFixture(t)

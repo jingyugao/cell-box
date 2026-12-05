@@ -6,11 +6,12 @@ import (
 	"time"
 )
 
-// HTTPService exposes one business TCP port to Traefik. The application must
-// listen on the Pod address, and all traffic must use the Cellbox middleware.
+// HTTPService exposes one business port through a Kubernetes Service. The
+// application listens on the Pod address and proxy traffic uses admission.
 type HTTPService struct {
-	Port               int `json:"port"`
-	IdleTimeoutSeconds int `json:"idleTimeoutSeconds"` // Zero uses 300 seconds.
+	Port               int  `json:"port"`
+	IdleTimeoutSeconds int  `json:"idleTimeoutSeconds"` // Zero uses 300 seconds.
+	ExternalIdle       bool `json:"externalIdle,omitempty"`
 }
 
 type HTTPRequest struct {
@@ -23,7 +24,10 @@ type HTTPServiceStatus struct {
 	Configuration  HTTPService   `json:"configuration"`
 	ServiceName    string        `json:"serviceName"`
 	Namespace      string        `json:"namespace"`
+	Phase          string        `json:"phase"`
+	Generation     uint64        `json:"generation"`
 	LastActivityAt time.Time     `json:"lastActivityAt"`
+	IdleAt         time.Time     `json:"idleAt"`
 	Requests       []HTTPRequest `json:"requests"`
 }
 

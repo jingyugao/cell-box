@@ -1,6 +1,6 @@
 # Cellbox
 
-Cellbox gives you isolated sandboxes over an HTTP API. On Kubernetes, it can **automatically checkpoint idle HTTP services to free node memory** and resume them on the next request. With a warm-pool hit, a sandbox resumes in about 100 ms with its process memory intact.
+Cellbox gives you isolated sandboxes over an HTTP API. On Kubernetes, the `runsc-tools` HTTP idle gateway can checkpoint an idle service through Cellbox and resume it on the next request. With a warm-pool hit, a sandbox resumes in about 100 ms with its process memory intact.
 
 A sandbox runs in [gVisor](https://gvisor.dev) on Kubernetes. You create it from a versioned template, run time-limited commands in it, read and write its files, proxy HTTP to services inside it, and suspend and resume it. Resume continues the same processes where they stopped; it does not start them again.
 
@@ -8,11 +8,11 @@ A sandbox runs in [gVisor](https://gvisor.dev) on Kubernetes. You create it from
 
 ## Run HTTP services on demand
 
-An internal dashboard, for example, can release its memory between visits and keep its in-memory cache across them. Run the service in a Cellbox sandbox, set `httpService.port` when creating the sandbox, and route all application traffic through the Cellbox middleware on your Traefik Ingress.
+An internal dashboard can release its memory between visits and keep its in-memory cache across them. Create a Kubernetes Box with `httpService.port` and `httpService.externalIdle: true`. Route ingress traffic through the `runsc-tools` HTTP idle gateway, with the Box's Kubernetes Service as its upstream.
 
-Once the last request finishes and the service stays idle for `httpService.idleTimeoutSeconds` (five minutes by default), Cellbox saves a checkpoint on the node and deletes the workload Pod. Open streams such as SSE or WebSocket connections keep the sandbox running. The next request to the same URL triggers a restore. Traefik waits until the service port accepts connections, then forwards that original request to the resumed process.
+When the service stays idle for `httpService.idleTimeoutSeconds` after the last request finishes, the gateway asks Cellbox to checkpoint it. Cellbox checks the current execution and outstanding requests before it saves the checkpoint and deletes the workload Pod. Open SSE or WebSocket streams keep the Box running. On the next request, the gateway waits for Cellbox to resume the Box and confirm the service port before forwarding.
 
-See the [Traefik plugin configuration](examples/traefik-static.yaml) and the [sandbox settings, middleware and Ingress example](examples/traefik.yaml).
+The [Traefik plugin example](examples/traefik.yaml) shows request admission and wake-up with a separate idle scheduler. To switch an existing Box to the idle gateway, route traffic through the gateway and enable external scheduling with `PATCH /v1/boxes/{id}/http-service` and `{"externalIdle":true}`.
 
 ## Why resume is fast
 

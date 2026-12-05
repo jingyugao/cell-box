@@ -2,6 +2,7 @@
 
 import argparse
 import concurrent.futures
+from datetime import datetime, timezone
 import http.client
 import json
 from pathlib import Path
@@ -42,7 +43,8 @@ class Validation:
             response = error
         with response:
             data = response.read()
-            if response.status != expected:
+            expected_statuses = (expected,) if isinstance(expected, int) else expected
+            if response.status not in expected_statuses:
                 raise RuntimeError(f"{method} {path}: HTTP {response.status}, expected {expected}: {data.decode()[:2000]}")
             return json.loads(data) if data else None
 
@@ -108,8 +110,20 @@ class Validation:
                 return box, runtime
             if box["phase"] == "failed":
                 raise RuntimeError(json.dumps(box))
+            if box["phase"] == "running" and not box.get("operationId"):
+                path = "/v1/boxes/" + self.name + "/http-service"
+                status = self.api("GET", path)
+                # Drive the external scheduling API while Traefik is responsible for admission.
+                idle_at = datetime.fromisoformat(status["idleAt"].replace("Z", "+00:00"))
+                if not status["requests"] and idle_at <= datetime.now(timezone.utc):
+                    result = self.api("POST", path + ":suspend", {"expectedGeneration": status["generation"],
+                        "lastActivityAt": status["lastActivityAt"]}, expected=(202, 409))
+                    if "error" not in result:
+                        self.wait(result)
+                    elif result["error"]["code"] not in ("BUSY", "STALE_GENERATION"):
+                        raise RuntimeError(json.dumps(result))
             time.sleep(1)
-        raise TimeoutError("Box did not automatically checkpoint: " + json.dumps(self.box()))
+        raise TimeoutError("Box did not checkpoint after an external idle request: " + json.dumps(self.box()))
 
     def run(self):
         template = self.api("POST", "/v1/templates", {"name": self.name, "description": "Traefik HTTP checkpoint/resume validation"}, 201)
@@ -121,7 +135,8 @@ class Validation:
         self.state["revisionId"] = build["result"]["revisionId"]
         self.save()
         self.wait(self.api("POST", "/v1/boxes", {"id": self.name, "ownerKey": self.client,
-            "revisionId": self.state["revisionId"], "httpService": {"port": 8000, "idleTimeoutSeconds": 10}}, 202))
+            "revisionId": self.state["revisionId"],
+            "httpService": {"port": 8000, "idleTimeoutSeconds": 10, "externalIdle": True}}, 202))
         self.state["homeVolumeId"] = self.box().get("homeVolumeId")
         self.save()
         middleware = {"apiVersion": "traefik.io/v1alpha1", "kind": "Middleware", "metadata": {"name": self.name, "namespace": self.args.namespace},
