@@ -211,6 +211,15 @@ With `staged=true`, the guest control API starts but the business program does n
 
 ## 6. Suspend, resume and the warm pool
 
+Both the Kubernetes and `local-runsc` providers build with the `runsc-tools/checkpoint` Go package checked into `third_party/runsc-tools`. The package supplies the `runsc` operations. Cellbox coordinates Box transitions, checks runtime compatibility, attaches volumes, and tracks readiness.
+
+| Provider | How it uses the package |
+| --- | --- |
+| Kubernetes | The node backend calls `Capture` inside its checkpoint staging directory. Cellbox syncs the persistent volumes, writes the manifest, and publishes the snapshot. After checking the restore ticket, the node wrapper uses `RestoreArgs` for both standard and deferred warm restores, then executes `runsc` with the inherited file descriptors. |
+| `local-runsc` | The server calls `Save` to publish an uncompressed snapshot and `Restore` to launch the process from an OCI bundle. The provider prepares the bundle, mount points, and network on the host. |
+
+See the [Kubernetes checkpoint backend](../internal/node/backend.go), [node wrapper](../internal/adapter/adapter.go), and [local provider](../internal/providers/localrunsc/checkpoint.go). For deployment, use the [node upgrade procedure](node-installation.md#update-cellbox-on-an-existing-node).
+
 Suspend differs from a fresh create in that it saves process state:
 
 ```text

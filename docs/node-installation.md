@@ -242,7 +242,18 @@ A running `cellbox-server` only proves the basics. Finish by creating a Box, sus
 
 ## Upgrade, migration and rollback
 
-- A new Cellbox server image does not update host components. To update the wrapper, install the matching version, check `--adapter-version`, and replace the file as in section 3. Changing the wrapper or `runsc.toml` does not need a containerd restart, but existing shims may keep the old settings; verify with a newly created Box.
+### Update Cellbox on an existing node
+
+Use the server image and `cellbox-runsc-wrapper` binary from the same Cellbox release or build. The server runs checkpoint capture and the host wrapper builds the restore command, so both need to be updated to run the same checkpoint package version.
+
+1. Confirm that the node has no active Box lifecycle operations. In the runtime handler's `runsc.toml`, find `binary_name` and follow the launcher script to the `cellbox-runsc-wrapper` binary it executes.
+2. Keep a copy of the installed wrapper for rollback. Stage the replacement beside the installed binary, verify its `--adapter-version` output and compare its checksum with the build output, then rename it over the installed binary. A wrapper-only replacement takes effect on the next invocation and requires no containerd restart.
+3. Set `server.image` to the matching image digest, apply the [Helm deployment](deployment.md), and verify the running Pod uses that digest. This procedure uses the gVisor build and runtime handler already installed on the node.
+4. Submit `POST /v1/boxes/{id}:resume` for an existing suspended test Box and poll `GET /v1/operations/{operationId}` until the Operation succeeds. Use `POST /v1/boxes/{id}:suspend` to produce a checkpoint with the updated server, then resume that checkpoint. Check the Box and persistent volume IDs after resume and request the application endpoint through its usual route.
+
+### Change the gVisor build or roll back
+
 - To change the gVisor build, install the whole release directory side by side (section 2), point the wrapper script and the handler's `runtime_path` at it, restart the runtime service, and restart the Cellbox server or update `controller.runsc`. The server compares the runsc file's inode and timestamps as well as its hash and keeps the old file mounted until it restarts, so do not replace a build in place. gVisor refuses a checkpoint from another `runsc --version`, so suspended Boxes will not restore under a different build, and neither will a Box still running on the old one once it suspends. Recreate them, or keep the old build and handler for them. HOME volumes are not affected.
+- To roll back a Cellbox-only update, redeploy the previous server image and restore its matching wrapper from the backup. Verify a suspend and resume cycle after rollback.
 - If the restart fails, keep the node cordoned, restore the backed-up configuration, remove files you added, restore the previous wrapper and `runsc.toml`, then restart the service and verify. For k3s restore the template or drop-in, not the generated file.
 - Never delete `tickets`, `requests`, `claims`, `workloads` or other runtime state under the node base to "reinstall". `helm uninstall` does not remove node components; deal with existing Boxes first, then remove the handler and components by hand.
