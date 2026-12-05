@@ -19,6 +19,7 @@ import (
 	api "github.com/jingyugao/cell-box/api/v1alpha1"
 	"github.com/jingyugao/cell-box/internal/homevolume"
 	"github.com/jingyugao/cell-box/internal/node"
+	"github.com/jingyugao/runsc-tools/checkpoint"
 )
 
 var sandboxID = regexp.MustCompile(`^[a-f0-9]{64}$`)
@@ -68,6 +69,14 @@ func (a Adapter) backgroundLoadFlag() string {
 		return "--background-load=" + BackgroundLoadLazy
 	}
 	return "--background-load=" + a.BackgroundLoad
+}
+
+func (a Adapter) restoreArgs(globalArgs []string, id, directory string) ([]string, error) {
+	args, err := checkpoint.RestoreArgs(id, directory, "--background", a.backgroundLoadFlag(), "--detach")
+	if err != nil {
+		return nil, err
+	}
+	return append(append([]string{}, globalArgs...), args...), nil
 }
 
 func argValue(args []string, key string) string {
@@ -245,7 +254,7 @@ func (a Adapter) Rewrite(args []string) ([]string, error) {
 			}
 			// Resume execution as soon as kernel state is restored. Memory pages
 			// load in the background; callers must check application readiness.
-			return append(append([]string{}, args[:idx]...), "restore", "--background", a.backgroundLoadFlag(), "--detach", "--image-path="+path, id), nil
+			return a.restoreArgs(args[:idx], id, path)
 		}
 		if err = a.claimHome(t); err != nil {
 			return nil, err
@@ -619,7 +628,7 @@ func (a Adapter) childStartArgs(args []string, idx int, id string) ([]string, er
 	a.mark(c.SandboxID, c.Ticket.PodUID, "started_marker")
 	if c.DeferredRestore {
 		a.mark(c.SandboxID, c.Ticket.PodUID, "exec_restore")
-		return append(append([]string{}, args[:idx]...), "restore", "--background", a.backgroundLoadFlag(), "--detach", "--image-path="+restorePath, id), nil
+		return a.restoreArgs(args[:idx], id, restorePath)
 	}
 	return args, nil
 }

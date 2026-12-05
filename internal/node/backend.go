@@ -21,6 +21,7 @@ import (
 	"github.com/jingyugao/cell-box/internal/portwait"
 	runtimebackend "github.com/jingyugao/cell-box/internal/runtime"
 	"github.com/jingyugao/cell-box/internal/telemetry"
+	"github.com/jingyugao/runsc-tools/checkpoint"
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -265,7 +266,10 @@ func (b *Backend) Checkpoint(ctx context.Context, r *api.ResumablePod, p *core.P
 	if err = AtomicJSON(filepath.Join(pending, "intent.json"), map[string]string{"podUID": string(p.UID), "sandboxID": live[0].Id}); err != nil {
 		return err
 	}
-	if err = b.command(ctx, "checkpoint", "--image-path="+pending, live[0].Id); err != nil {
+	run := func(ctx context.Context, args ...string) ([]byte, error) {
+		return nil, b.command(ctx, args...)
+	}
+	if err = checkpoint.Capture(ctx, run, live[0].Id, pending); err != nil {
 		return err
 	}
 	checkpointMounts := uniqueVolumeMounts(mounts)
