@@ -20,6 +20,7 @@ import (
 	"github.com/jingyugao/cell-box/internal/guestapi"
 	"github.com/jingyugao/cell-box/internal/homevolume"
 	"github.com/jingyugao/cell-box/internal/inventory"
+	"github.com/jingyugao/runsc-tools/checkpoint"
 	"golang.org/x/sys/unix"
 )
 
@@ -268,13 +269,7 @@ func (p *Provider) suspend(ctx context.Context, r record, transition string) err
 		return err
 	}
 	path := p.snapshotPath(r)
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return p.failTransition(r, err)
-	}
-	if _, err := p.run(ctx, "checkpoint", "--compression=none", "--image-path="+path, r.Handle.ID); err != nil {
-		return p.failTransition(r, err)
-	}
-	if err := p.validateSnapshot(r); err != nil {
+	if err := checkpoint.Save(ctx, p.run, r.Handle.ID, path); err != nil {
 		return p.failTransition(r, err)
 	}
 	if err := p.deleteExecution(ctx, r.Handle.ID); err != nil {
@@ -333,16 +328,7 @@ func (p *Provider) validateSnapshot(r record) error {
 	if !identifier.MatchString(r.Snapshot) {
 		return errors.New("invalid local checkpoint identity")
 	}
-	for _, name := range []string{"checkpoint.img", "pages.img", "pages_meta.img"} {
-		info, err := os.Lstat(filepath.Join(p.snapshotPath(r), name))
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return errors.New("invalid local checkpoint payload")
-		}
-	}
-	return nil
+	return checkpoint.Validate(p.snapshotPath(r))
 }
 
 func (p *Provider) resume(ctx context.Context, r record, transition string, ports []int) error {
@@ -396,7 +382,7 @@ func (p *Provider) resume(ctx context.Context, r record, transition string, port
 	if err := r.Network.configureGuest(ctx); err != nil {
 		return p.failTransition(r, err)
 	}
-	if _, err := p.run(ctx, "restore", "--detach", "--bundle="+filepath.Join(p.dir(r.Handle.Name), "bundle"), "--image-path="+p.snapshotPath(r), r.Handle.ID); err != nil {
+	if err := checkpoint.Restore(ctx, p.run, r.Handle.ID, filepath.Join(p.dir(r.Handle.Name), "bundle"), p.snapshotPath(r)); err != nil {
 		return p.failTransition(r, err)
 	}
 	if err := waitPortsListening(ctx, r.Network.Guest, ports, r.Spec.Config.Env[guestapi.InstanceIDEnv]); err != nil {

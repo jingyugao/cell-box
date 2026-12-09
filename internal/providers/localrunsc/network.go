@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/jingyugao/runsc-tools/netns"
 )
 
 // network records the host-side resources owned by one local runsc sandbox.
@@ -195,19 +197,9 @@ func (n network) configureGuest(ctx context.Context) error {
 	if err := n.validate(); err != nil {
 		return err
 	}
-	if _, err := command(ctx, "ip", "-n", n.Name, "link", "set", "lo", "up"); err != nil {
-		return fmt.Errorf("bring up loopback in %s: %w", n.Name, err)
-	}
-	if _, err := command(ctx, "ip", "-n", n.Name, "addr", "replace", n.Guest+"/30", "dev", "eth0"); err != nil {
-		return fmt.Errorf("assign guest address in %s: %w", n.Name, err)
-	}
-	if _, err := command(ctx, "ip", "-n", n.Name, "link", "set", "eth0", "up"); err != nil {
-		return fmt.Errorf("bring up guest veth in %s: %w", n.Name, err)
-	}
-	if _, err := command(ctx, "ip", "-n", n.Name, "route", "replace", "default", "via", n.Host, "dev", "eth0"); err != nil {
-		return fmt.Errorf("add default route in %s: %w", n.Name, err)
-	}
-	return nil
+	address, _ := netip.ParsePrefix(n.Guest + "/30")
+	gateway, _ := netip.ParseAddr(n.Host)
+	return (netns.IPv4Link{Namespace: n.Name, Device: "eth0", Address: address, Gateway: gateway}).Configure(ctx)
 }
 
 func (n network) validate() error {
