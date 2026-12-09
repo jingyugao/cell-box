@@ -117,6 +117,25 @@ func (s *Server) updateWorkload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "workload has not been activated", 409)
 		return
 	}
+	// Validate the whole v1alpha2 release before touching the running command.
+	// Starting it also validates, but that is too late once the old process has
+	// been stopped. Keep the second validation at materialization time.
+	if v2 {
+		release := filepath.Join(cfg.Env[guestapi.WorkloadReleasesEnv], "versions", revision)
+		data, err := readWorkloadManifest(cfg.Env[guestapi.WorkloadReleasesEnv], release)
+		if err != nil {
+			http.Error(w, "requested workload is not available", 422)
+			return
+		}
+		manifest, err := agentconfig.Parse(data)
+		if err == nil {
+			err = agents.ValidateRelease(manifest, release)
+		}
+		if err != nil {
+			http.Error(w, "requested workload failed validation", 422)
+			return
+		}
+	}
 	if v2 && len(cfg.Command) == 0 && !s.workloadFailed && !s.monitorWorkload && s.proc == nil && s.revision == revision {
 		w.WriteHeader(http.StatusNoContent)
 		return

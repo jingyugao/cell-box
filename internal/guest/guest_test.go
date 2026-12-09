@@ -1340,6 +1340,20 @@ func main() { if err := os.WriteFile("/workspace/started", []byte(fmt.Sprintf("%
 		time.Sleep(20 * time.Millisecond)
 	}
 	check("GET", "/healthz", nil, 200)
+	// A candidate with invalid permissions must not stop the active command.
+	m.processMu.Lock()
+	runningPID := m.process.Pid
+	m.processMu.Unlock()
+	for _, rev := range append([]string{bad}, invalidDirs...) {
+		update(rev, 422)
+		m.processMu.Lock()
+		currentPID := m.workloadPIDLocked()
+		m.processMu.Unlock()
+		if currentPID != runningPID {
+			t.Fatalf("invalid candidate %s changed active PID: got %d, want %d", rev, currentPID, runningPID)
+		}
+		check("GET", "/healthz", nil, 200)
+	}
 	m.processMu.Lock()
 	pid, done := m.process.Pid, m.processDone
 	m.processMu.Unlock()
@@ -1358,7 +1372,7 @@ func main() { if err := os.WriteFile("/workspace/started", []byte(fmt.Sprintf("%
 	for _, rev := range invalidDirs {
 		selectRelease(rev)
 		got := request(forward, "PUT", "/v1/workload", strings.NewReader(`{"revision":"`+rev+`"}`))
-		if got.Code != 500 {
+		if got.Code != 422 {
 			t.Fatalf("unsafe directory release %s: %d %s", rev, got.Code, got.Body)
 		}
 		m.processMu.Lock()
@@ -1372,7 +1386,7 @@ func main() { if err := os.WriteFile("/workspace/started", []byte(fmt.Sprintf("%
 		}
 		check("GET", "/healthz", nil, 503)
 	}
-	update(bad, 500)
+	update(bad, 422)
 	check("GET", "/healthz", nil, 503)
 	check("POST", "/v1/activate", nil, 409)
 	if err := m.install(m.self, "handoff-after-failure"); err != nil {
