@@ -48,7 +48,12 @@ func TestMountedClaudePluginPolicy(t *testing.T) {
 		if err != nil {
 			t.Skip("read-only mount test requires bubblewrap")
 		}
-		cmd := exec.Command(bwrap, "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--proc", "/proc", "--bind", dir, "/tmp", "--ro-bind", src, release, "--ro-bind", os.Args[0], "/plugin-test", "--setenv", child, "1", "/plugin-test", "-test.run=^TestMountedClaudePluginPolicy$", "-test.v")
+		cmd := exec.Command(bwrap,
+			"--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+			"--dev", "/dev", "--proc", "/proc", "--bind", dir, "/tmp", "--ro-bind", src, release,
+			"--ro-bind", os.Args[0], "/plugin-test",
+			"--setenv", "TMPDIR", "/tmp", "--setenv", "GOTMPDIR", "/tmp", "--setenv", child, "1",
+			"/plugin-test", "-test.run=^TestMountedClaudePluginPolicy$", "-test.v")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("%v\n%s", err, out)
 		}
