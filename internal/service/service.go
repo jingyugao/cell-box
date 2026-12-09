@@ -172,7 +172,6 @@ func NewContext(parent context.Context, config Config, providers map[string]boxp
 	}
 	s.startRetention()
 	s.startRuntimeObservers()
-	s.startHTTPIdleWorker()
 	return s, nil
 }
 func (s *Service) Done() <-chan struct{} { return s.ctx.Done() }

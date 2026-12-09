@@ -512,7 +512,7 @@ components:
     HTTPService:
       type: object
       additionalProperties: false
-      description: Opt-in direct Kubernetes Service for a non-staged Box. Install the Cellbox Traefik middleware and route business traffic through it. Traefik retains its configured connection pooling and protocol settings. Business listeners must accept connections on the Pod address. Readiness confirms the current ready endpoint and a TCP connection through the Service, not application health.
+      description: Opt-in direct Kubernetes Service for a non-staged Box. Route business traffic through a proxy that registers requests with Cellbox before forwarding. Business listeners must accept connections on the Pod address. Readiness confirms the current ready endpoint and a TCP connection through the Service.
       required: [port]
       properties:
         port:
@@ -526,6 +526,9 @@ components:
           minimum: 0
           maximum: 86400
           default: 300
+        externalIdle:
+          type: boolean
+          description: Allow an external gateway to request an idle checkpoint. Omission disables automatic idle scheduling for this Box.
     HTTPRequest:
       type: object
       additionalProperties: false
@@ -537,12 +540,15 @@ components:
     HTTPServiceStatus:
       type: object
       additionalProperties: false
-      required: [configuration, serviceName, namespace, lastActivityAt, requests]
+      required: [configuration, serviceName, namespace, phase, generation, lastActivityAt, idleAt, requests]
       properties:
         configuration: {$ref: '#/components/schemas/HTTPService'}
         serviceName: {type: string}
         namespace: {type: string}
+        phase: {type: string}
+        generation: {type: integer, minimum: 0}
         lastActivityAt: {type: string, format: date-time}
+        idleAt: {type: string, format: date-time}
         requests:
           type: array
           items: {$ref: '#/components/schemas/HTTPRequest'}
@@ -1461,6 +1467,57 @@ paths:
               schema: {$ref: '#/components/schemas/HTTPServiceStatus'}
         default:
           $ref: '#/components/responses/Error'
+    patch:
+      operationId: setHTTPIdleOwner
+      summary: Enable or disable external idle scheduling on an existing Box
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [externalIdle]
+              properties:
+                externalIdle: {type: boolean}
+      responses:
+        "204":
+          description: External idle setting recorded without changing the Box execution or activity
+        default:
+          $ref: '#/components/responses/Error'
+  /v1/boxes/{id}/http-service:suspend:
+    post:
+      operationId: suspendIdleHTTPService
+      summary: Request checkpoint of an externally managed idle HTTP service
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expectedGeneration, lastActivityAt]
+              properties:
+                expectedGeneration: {type: integer, minimum: 1}
+                lastActivityAt: {type: string, format: date-time}
+      responses:
+        "202":
+          description: Suspend accepted after checking the generation, idle deadline, activity timestamp and outstanding requests
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RuntimeOperation'}
+        default:
+          $ref: '#/components/responses/Error'
   /v1/boxes/{id}/http-requests/{requestId}:
     parameters:
     - in: path
@@ -1472,15 +1529,15 @@ paths:
       required: true
       schema: {type: string, pattern: '^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$'}
     put:
-      summary: Admit one Traefik request, resuming the Box if necessary
+      summary: Admit one proxy request, resuming the Box if necessary
       description: Persist a caller-allocated request ID before waiting for a shared resume operation and the current Service endpoint. Returns only when forwarding can start. At most 1024 active and waiting requests per Box. An outstanding request blocks suspend and destructive lifecycle operations. IDs must be unique per request; repeat PUT of the same outstanding ID does not allocate another request. The caller must DELETE even after an uncertain PUT outcome. This endpoint does not forward business traffic.
       operationId: admitHTTPRequest
       responses:
-        "204": {description: Request admitted; Traefik can forward the original request}
+        "204": {description: Request admitted for forwarding}
         default:
           $ref: '#/components/responses/Error'
     delete:
-      summary: Release one completed Traefik request
+      summary: Release one completed proxy request
       description: Idempotently remove an outstanding request. The idle interval starts when a request is released. Requests never expire automatically; if Traefik crashes or release cannot be confirmed, inspect outstanding requests and release an orphan only after confirming its business request has ended. Premature release can allow checkpointing an active request.
       operationId: releaseHTTPRequest
       responses:

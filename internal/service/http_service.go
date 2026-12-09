@@ -14,10 +14,11 @@ import (
 )
 
 // HTTPService opts one business port into direct Kubernetes Service routing.
-// All business requests must pass through the Cellbox Traefik middleware.
+// Business requests must be admitted by the control API before forwarding.
 type HTTPService struct {
-	Port               int `json:"port"`
-	IdleTimeoutSeconds int `json:"idleTimeoutSeconds"`
+	Port               int  `json:"port"`
+	IdleTimeoutSeconds int  `json:"idleTimeoutSeconds"`
+	ExternalIdle       bool `json:"externalIdle,omitempty"`
 }
 
 func (h *HTTPService) validate() error {
@@ -52,7 +53,10 @@ type HTTPServiceStatus struct {
 	Configuration  HTTPService   `json:"configuration"`
 	ServiceName    string        `json:"serviceName"`
 	Namespace      string        `json:"namespace"`
+	Phase          string        `json:"phase"`
+	Generation     uint64        `json:"generation"`
 	LastActivityAt time.Time     `json:"lastActivityAt"`
+	IdleAt         time.Time     `json:"idleAt"`
 	Requests       []HTTPRequest `json:"requests"`
 }
 
@@ -74,8 +78,47 @@ func (tx *storeTx) touchHTTPService(b boxRecord, now time.Time) error {
 
 func (s *Service) registerHTTPService(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/boxes/{id}/http-service", s.httpServiceStatus)
+	mux.HandleFunc("PATCH /v1/boxes/{id}/http-service", s.setHTTPIdleOwner)
+	mux.HandleFunc("POST /v1/boxes/{id}/http-service:suspend", s.suspendExternalHTTPService)
 	mux.HandleFunc("PUT /v1/boxes/{id}/http-requests/{requestId}", s.admitHTTPRequest)
 	mux.HandleFunc("DELETE /v1/boxes/{id}/http-requests/{requestId}", s.finishHTTPRequest)
+}
+
+func (s *Service) setHTTPIdleOwner(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		ExternalIdle *bool `json:"externalIdle"`
+	}
+	if err := decodeLimit(w, r, &input, 512); err != nil {
+		fail(w, err)
+		return
+	}
+	if input.ExternalIdle == nil {
+		fail(w, apiError("INVALID_REQUEST", "externalIdle is required"))
+		return
+	}
+	id := r.PathValue("id")
+	unlock := s.admissions.lock(id)
+	defer unlock()
+	err := s.store.Write(r.Context(), func(tx *storeTx) error {
+		b, err := tx.Box(clientID(r), id)
+		if err != nil {
+			return err
+		}
+		if b.Box.HTTPService == nil || b.Box.Phase == "deleted" {
+			return apiError("NOT_FOUND", "Box has no HTTP service")
+		}
+		if b.Box.HTTPService.ExternalIdle == *input.ExternalIdle {
+			return nil
+		}
+		b.Box.HTTPService.ExternalIdle = *input.ExternalIdle
+		b.Box.Version++
+		return tx.PutBox(b)
+	})
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Service) httpServiceStatus(w http.ResponseWriter, r *http.Request) {
@@ -98,7 +141,48 @@ func (s *Service) httpServiceStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, HTTPServiceStatus{Configuration: *b.Box.HTTPService, ServiceName: b.Handle.Name,
-		Namespace: b.Handle.Namespace, LastActivityAt: a.LastActivityAt, Requests: requests})
+		Namespace: b.Handle.Namespace, Phase: b.Box.Phase, Generation: b.Box.Generation,
+		LastActivityAt: a.LastActivityAt, IdleAt: time.UnixMilli(a.IdleAt).UTC(), Requests: requests})
+}
+
+func (s *Service) suspendExternalHTTPService(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		ExpectedGeneration uint64    `json:"expectedGeneration"`
+		LastActivityAt     time.Time `json:"lastActivityAt"`
+	}
+	if err := decodeLimit(w, r, &input, 512); err != nil {
+		fail(w, err)
+		return
+	}
+	if input.ExpectedGeneration == 0 || input.LastActivityAt.IsZero() {
+		fail(w, apiError("INVALID_REQUEST", "expectedGeneration and lastActivityAt are required"))
+		return
+	}
+	op, err := s.suspendIdleHTTPService(r.Context(), clientID(r), r.PathValue("id"), input.ExpectedGeneration, time.Now(), input.LastActivityAt)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, op)
+}
+
+func (s *Service) suspendIdleHTTPService(ctx context.Context, client, id string, generation uint64, now, observedActivity time.Time) (Operation, error) {
+	return s.actionWithCheck(ctx, client, id, "suspend", &generation, func(tx *storeTx, current boxRecord) error {
+		h := current.Box.HTTPService
+		if h == nil || !h.ExternalIdle {
+			return apiError("CONFLICT", "External HTTP idle management is disabled for this Box")
+		}
+		a, err := readRecord[httpActivity](tx.ctx, tx.tx, "http_activity", current.Box.ID)
+		if err != nil {
+			return err
+		}
+		if a.IdleAt > now.UnixMilli() || !a.LastActivityAt.Equal(observedActivity) {
+			return apiError("BUSY", "HTTP service became active")
+		}
+		// Bound retries if the accepted suspend later fails in the runtime.
+		a.IdleAt = now.Add(30 * time.Second).UnixMilli()
+		return tx.put("http_activity", current.Box.ID, current.ClientID, current.Box.ID, a)
+	})
 }
 
 func (s *Service) addHTTPRequest(ctx context.Context, client, id, requestID string) error {
@@ -321,55 +405,4 @@ func (s *Service) admitRunningHTTPRequest(ctx context.Context, b boxRecord, requ
 		activity.ReadyExecutionID = b.ExecutionID
 		return tx.put("http_activity", b.Box.ID, b.ClientID, b.Box.ID, activity)
 	})
-}
-
-func (s *Service) startHTTPIdleWorker() {
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-s.ctx.Done():
-				return
-			case now := <-ticker.C:
-				s.suspendIdleHTTPServices(now)
-			}
-		}
-	}()
-}
-
-func (s *Service) suspendIdleHTTPServices(now time.Time) {
-	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
-	defer cancel()
-	// Only read opted-in, due services with no pending requests. Do not scan
-	// unrelated Box records or infer idle from process-local connection state.
-	boxes, err := listRecords[boxRecord](ctx, s.store.db, "boxes", `AND json_extract(record,'$.box.phase')='running'
-		AND id IN (SELECT id FROM runtime_records WHERE kind='http_activity' AND json_extract(record,'$.idleAt')<=?)
-		AND NOT EXISTS (SELECT 1 FROM runtime_records requests WHERE requests.kind='http_requests' AND requests.box_id=runtime_records.id)`, now.UnixMilli())
-	if err != nil {
-		slog.Error("HTTP service idle query failed", "error", err)
-		return
-	}
-	for _, b := range boxes {
-		_, err := s.actionWithCheck(ctx, b.ClientID, b.Box.ID, "suspend", &b.Box.Generation, func(tx *storeTx, current boxRecord) error {
-			a, err := readRecord[httpActivity](tx.ctx, tx.tx, "http_activity", current.Box.ID)
-			if err != nil {
-				return err
-			}
-			if a.IdleAt > now.UnixMilli() {
-				return apiError("BUSY", "HTTP service became active")
-			}
-			// Bound retries if this accepted suspend later fails in the runtime.
-			a.IdleAt = now.Add(30 * time.Second).UnixMilli()
-			return tx.put("http_activity", current.Box.ID, current.ClientID, current.Box.ID, a)
-		})
-		if err != nil {
-			var apiErr *APIError
-			if !errors.As(err, &apiErr) || (apiErr.Code != "BUSY" && apiErr.Code != "CONFLICT" && apiErr.Code != "STALE_GENERATION") {
-				slog.Error("HTTP service auto-suspend failed", "box", b.Box.ID, "error", err)
-			}
-		}
-	}
 }
