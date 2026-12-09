@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/jingyugao/cell-box/api/agentconfig"
 	"github.com/jingyugao/cell-box/internal/agents"
@@ -137,13 +136,9 @@ func (s *Server) updateWorkload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else if s.proc != nil {
-		err := s.proc.Signal(syscall.Signal(0))
-		if err == nil && s.revision == revision {
+		running := trackedWorkloadRunning(s.proc)
+		if running && s.revision == revision {
 			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		if err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, unix.ESRCH) {
-			http.Error(w, "could not inspect workload", 500)
 			return
 		}
 		if err := stopWorkload(s.proc); err != nil {
@@ -168,27 +163,6 @@ func (s *Server) updateWorkload(w http.ResponseWriter, r *http.Request) {
 	}
 	s.proc, s.revision, s.monitorWorkload = p, revision, v2
 	w.WriteHeader(http.StatusNoContent)
-}
-
-// Wait for the entire process group, including children that outlive its leader.
-func stopWorkload(p *os.Process) error {
-	for _, sig := range []syscall.Signal{unix.SIGTERM, unix.SIGKILL} {
-		if err := unix.Kill(-p.Pid, sig); err != nil && !errors.Is(err, unix.ESRCH) {
-			return err
-		}
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			err := unix.Kill(-p.Pid, 0)
-			if errors.Is(err, unix.ESRCH) {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			time.Sleep(25 * time.Millisecond)
-		}
-	}
-	return errors.New("workload termination timed out")
 }
 
 func releaseToolEnabled(c guestapi.Config, id string) bool {

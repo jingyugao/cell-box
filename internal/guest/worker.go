@@ -25,6 +25,7 @@ import (
 const localToolHeader = "X-Cellbox-Worker-Tool"
 const workerBusyHeader = "X-Cellbox-Worker-Busy"
 const workerABI = "cellbox-worker-v1"
+const supervisorCapability = "cellbox-process-control-v2"
 
 type pendingWorkKey struct{}
 
@@ -56,6 +57,17 @@ func ServeWorker(input io.Reader) error {
 	if err := json.NewDecoder(io.LimitReader(input, 2<<20)).Decode(&w); err != nil {
 		return err
 	}
+	ctl := &http.Client{Transport: unixTransport(filepath.Join(w.Directory, "control")), Timeout: 8 * time.Second}
+	res, err := ctl.Get("http://supervisor/__supervisor/capabilities")
+	if err != nil {
+		return fmt.Errorf("supervisor capability negotiation: %w", err)
+	}
+	var capability string
+	err = json.NewDecoder(io.LimitReader(res.Body, 1024)).Decode(&capability)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || err != nil || capability != supervisorCapability {
+		return errors.New("incompatible supervisor process control")
+	}
 	self, err := os.Executable()
 	if err != nil {
 		return err
@@ -64,7 +76,6 @@ func ServeWorker(input io.Reader) error {
 	if err != nil {
 		return err
 	}
-	ctl := &http.Client{Transport: unixTransport(filepath.Join(w.Directory, "control")), Timeout: 8 * time.Second}
 	s.launch = func(cfg guestapi.Config) (*os.Process, error) {
 		body, err := json.Marshal(cfg.Command)
 		if err != nil {
@@ -200,6 +211,10 @@ func ServeWorker(input io.Reader) error {
 const processJSONLimit = agentconfig.MaxCmdJSONBytes + 6*4096
 
 func (m *guestManager) launch(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && r.URL.Path == "/__supervisor/capabilities" {
+		writeJSON(w, http.StatusOK, supervisorCapability)
+		return
+	}
 	if r.URL.Path != "/process" {
 		http.NotFound(w, r)
 		return

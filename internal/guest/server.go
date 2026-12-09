@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/jingyugao/cell-box/internal/guestapi"
-	"golang.org/x/sys/unix"
 )
 
 type Server struct {
@@ -95,7 +94,7 @@ func (s *Server) workloadAlive() (bool, error) {
 	if s.workloadRunning != nil {
 		return s.workloadRunning()
 	}
-	return s.proc != nil && s.proc.Signal(unix.Signal(0)) == nil, nil
+	return trackedWorkloadRunning(s.proc), nil
 }
 
 func (s *Server) instanceID() string {
@@ -388,7 +387,7 @@ func (s *Server) Shutdown() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.proc != nil {
-		_ = unix.Kill(-s.proc.Pid, unix.SIGKILL)
+		_ = killWorkload(s.proc)
 	}
 }
 

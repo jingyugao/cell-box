@@ -1060,6 +1060,7 @@ func TestGuestConfiguresReadOnlyMountedRelease(t *testing.T) {
 	}{{idleRelease, true}, {cmdRelease, false}} {
 		config := guestapi.Config{Env: map[string]string{guestapi.WorkloadReleasesEnv: "/releases"}, HarnessRevision: filepath.Base(tc.release)}
 		s := &Server{cfg: config, boxID: "box-1"}
+		s.workloadRunning = func() (bool, error) { return true, nil }
 		calls := 0
 		s.launch = func(c guestapi.Config) (*os.Process, error) {
 			calls++
@@ -1242,20 +1243,31 @@ func TestManagedWorkloadHandoffAfterExit(t *testing.T) {
 }
 
 func TestStopWorkloadKillsGroupAfterLeaderExits(t *testing.T) {
-	// Adopt and reap the orphan so a zombie is not mistaken for a live group.
-	if err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); err != nil {
-		t.Fatal(err)
+	// Isolate the production subreaper from the rest of the test process.
+	if os.Getenv("CELLBOX_REAPER_TEST") != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestStopWorkloadKillsGroupAfterLeaderExits$", "-test.v")
+		cmd.Env = append(os.Environ(), "CELLBOX_REAPER_TEST=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("reaper subprocess: %v\n%s", err, out)
+		}
+		return
 	}
-	defer unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0)
-	pidFile := filepath.Join(t.TempDir(), "child")
-	cmd := exec.Command("/bin/sh", "-c", `trap 'exit 0' TERM; /bin/sh -c 'trap "" TERM; echo $$ > "$1"; exec /bin/sleep 60' child "$1" & wait`, "parent", pidFile)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "agent")
+	build := exec.Command("go", "build", "-o", bin, "github.com/jingyugao/cell-box/cmd/cellbox-container-agent")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build agent: %v\n%s", err, out)
 	}
-	defer unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
-	leaderDone := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(leaderDone) }()
+	pidFile := filepath.Join(dir, "child")
+	cfg := testConfig(t)
+	cfg.Command = []string{"/bin/sh", "-c", `/bin/sh -c 'trap "" TERM; echo $$ > "$1"; exec /bin/sleep 60' child "$1" & while [ ! -s "$1" ]; do sleep .01; done; exit 0`, "parent", pidFile}
+	manager := &guestManager{cfg: cfg, self: bin}
+	argv, _ := json.Marshal(cfg.Command)
+	res := request(http.HandlerFunc(manager.launch), "POST", "/process", bytes.NewReader(argv))
+	if res.Code != http.StatusOK {
+		t.Fatalf("launch: %d %s", res.Code, res.Body)
+	}
+	defer stopWorkload(manager.process)
 	var childPID int
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
@@ -1271,34 +1283,94 @@ func TestStopWorkloadKillsGroupAfterLeaderExits(t *testing.T) {
 	if childPID == 0 {
 		t.Fatal("child did not start")
 	}
-	childDone := make(chan struct{})
-	go func() {
-		defer close(childDone)
-		<-leaderDone
-		for i := 0; i < 800; i++ {
-			pid, _ := unix.Wait4(childPID, nil, unix.WNOHANG, nil)
-			if pid == childPID {
-				return
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-	}()
-	manager := &guestManager{process: cmd.Process, processDone: leaderDone}
+	select {
+	case <-manager.processDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("leader did not exit before stop")
+	}
 	started := time.Now()
-	res := request(http.HandlerFunc(manager.launch), "DELETE", "/process", nil)
+	res = request(http.HandlerFunc(manager.launch), "DELETE", "/process", nil)
 	if res.Code != http.StatusNoContent {
 		t.Fatalf("supervisor stop: %d %s", res.Code, res.Body)
 	}
 	if time.Since(started) < 3*time.Second {
-		t.Fatal("returned before the TERM grace period and KILL")
+		t.Fatal("returned before TERM grace period and KILL")
 	}
+	var info unix.Siginfo
+	if err := unix.Waitid(unix.P_PID, childPID, &info, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT, nil); !errors.Is(err, unix.ECHILD) {
+		t.Fatalf("orphan was not reaped by production reaper: %v", err)
+	}
+	if err := unix.Kill(childPID, 0); !errors.Is(err, unix.ESRCH) {
+		t.Fatalf("child still exists: %v", err)
+	}
+}
+
+func TestRetiredWorkloadNeverSignalsReusedGroup(t *testing.T) {
+	if err := enableWorkloadReaper(); err != nil {
+		t.Fatal(err)
+	}
+	old := exec.Command("/bin/true")
+	old.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := old.Start(); err != nil {
+		t.Fatal(err)
+	}
+	w := trackWorkload(old)
 	select {
-	case <-childDone:
-	case <-time.After(time.Second):
-		t.Fatal("child not reaped")
+	case <-w.retired:
+	case <-time.After(5 * time.Second):
+		t.Fatal("workload was not retired")
 	}
-	if err := unix.Kill(-cmd.Process.Pid, 0); !errors.Is(err, unix.ESRCH) {
-		t.Fatalf("group still exists: %v", err)
+	other := exec.Command("/bin/sleep", "60")
+	other.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := other.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Process.Kill(); _ = other.Wait() }()
+	// Model reuse deterministically: the retained process object now names the
+	// unrelated live group, while its original lifecycle is already retired.
+	old.Process.Pid = other.Process.Pid
+	manager := &guestManager{process: old.Process, processDone: w.exited}
+	res := request(http.HandlerFunc(manager.launch), "DELETE", "/process", nil)
+	if res.Code != http.StatusNoContent {
+		t.Fatalf("stop retired group: %d %s", res.Code, res.Body)
+	}
+	if err := other.Process.Signal(syscall.Signal(0)); err != nil {
+		t.Fatalf("unrelated group was signaled: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	var info unix.Siginfo
+	if err := unix.Waitid(unix.P_PID, other.Process.Pid, &info, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT, nil); err != nil || info.Signo != 0 {
+		t.Fatalf("unrelated group exited after cleanup: info=%+v error=%v", info, err)
+	}
+}
+
+func TestWorkerRejectsOldSupervisorBeforeHandshake(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "agent")
+	build := exec.Command("go", "build", "-o", bin, "github.com/jingyugao/cell-box/cmd/cellbox-container-agent")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build agent: %v\n%s", err, out)
+	}
+	listener, err := net.Listen("unix", filepath.Join(dir, "control"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The old supervisor only implements POST /process.
+		http.NotFound(w, r)
+	})}
+	go server.Serve(listener)
+	defer server.Close()
+	socket := filepath.Join(dir, "worker")
+	input, _ := json.Marshal(workerStart{Config: testConfig(t), Directory: dir, Socket: socket})
+	cmd := exec.Command(bin, "__worker")
+	cmd.Stdin = bytes.NewReader(input)
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "incompatible supervisor process control") {
+		t.Fatalf("worker accepted old supervisor: %v %s", err, out)
+	}
+	if _, err := os.Stat(socket); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("worker opened handshake socket: %v", err)
 	}
 }
 

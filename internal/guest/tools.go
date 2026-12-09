@@ -244,6 +244,9 @@ func startWorkloadWithWait(self string, c guestapi.Config) (*os.Process, <-chan 
 	if err := setupWorkload(self, c); err != nil {
 		return nil, nil, err
 	}
+	if err := enableWorkloadReaper(); err != nil {
+		return nil, nil, err
+	}
 	cmd := exec.Command(self, append([]string{"__child"}, c.Command...)...)
 	cmd.Dir = c.Workspace
 	if c.CommandDir != "" {
@@ -259,9 +262,8 @@ func startWorkloadWithWait(self string, c guestapi.Config) (*os.Process, <-chan 
 	if err := cmd.Start(); err != nil {
 		return nil, nil, err
 	}
-	done := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(done) }()
-	return cmd.Process, done, nil
+	w := trackWorkload(cmd)
+	return cmd.Process, w.exited, nil
 }
 
 type peerListener struct {
