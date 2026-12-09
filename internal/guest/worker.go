@@ -37,7 +37,7 @@ type workerStart struct {
 
 type workerState struct {
 	ABI, Identity, BoxID, Revision string
-	Active                         bool
+	Active, MonitorWorkload        bool
 }
 
 func unixTransport(path string) *http.Transport {
@@ -88,7 +88,7 @@ func ServeWorker(input io.Reader) error {
 		defer stateMu.Unlock()
 		s.mu.Lock()
 		s.identityMu.Lock()
-		state := workerState{workerABI, s.identity, s.boxID, s.revision, s.active}
+		state := workerState{workerABI, s.identity, s.boxID, s.revision, s.active, s.monitorWorkload}
 		s.identityMu.Unlock()
 		s.mu.Unlock()
 		raw, err := json.Marshal(state)
@@ -107,7 +107,7 @@ func ServeWorker(input io.Reader) error {
 		if err = json.Unmarshal(raw, &state); err != nil || state.ABI != workerABI {
 			return errors.New("incompatible Guest handoff state")
 		}
-		s.identity, s.boxID, s.revision, s.active = state.Identity, state.BoxID, state.Revision, state.Active
+		s.identity, s.boxID, s.revision, s.active, s.monitorWorkload = state.Identity, state.BoxID, state.Revision, state.Active, state.MonitorWorkload
 		if w.WorkloadPID > 0 {
 			s.proc, err = os.FindProcess(w.WorkloadPID)
 			if err != nil {

@@ -21,21 +21,22 @@ import (
 )
 
 type Server struct {
-	cfg            guestapi.Config
-	self           string
-	launch         func(guestapi.Config) (*os.Process, error)
-	tools          map[string]compiledTool
-	staged         bool
-	mu             sync.Mutex
-	active         bool
-	restoring      bool
-	busy           int
-	revision       string
-	proc           *os.Process
-	proxyTransport *http.Transport
-	identityMu     sync.Mutex
-	identity       string
-	boxID          string
+	cfg             guestapi.Config
+	self            string
+	launch          func(guestapi.Config) (*os.Process, error)
+	tools           map[string]compiledTool
+	staged          bool
+	mu              sync.Mutex
+	active          bool
+	restoring       bool
+	busy            int
+	revision        string
+	proc            *os.Process
+	monitorWorkload bool
+	proxyTransport  *http.Transport
+	identityMu      sync.Mutex
+	identity        string
+	boxID           string
 }
 
 func NewServer(c guestapi.Config, self string, staged bool) (*Server, error) {
@@ -55,6 +56,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		if instanceID := s.instanceID(); instanceID != "" {
 			w.Header().Set(guestapi.InstanceIDHeader, instanceID)
+		}
+		s.mu.Lock()
+		failed := s.monitorWorkload && (s.proc == nil || s.proc.Signal(unix.Signal(0)) != nil)
+		s.mu.Unlock()
+		if failed {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "workload failed"})
+			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
@@ -318,15 +326,24 @@ func (s *Server) Activate() error {
 	defer s.mu.Unlock()
 	if s.active || s.restoring {
 		if s.active {
+			if s.monitorWorkload && (s.proc == nil || s.proc.Signal(unix.Signal(0)) != nil) {
+				return errors.New("workload has exited")
+			}
 			return nil
 		}
 		return errors.New("restore in progress")
 	}
-	cfg, revision, err := s.selectedWorkload()
+	cfg, revision, v2, err := s.selectedWorkload()
 	if err != nil {
 		return err
 	}
 	if len(cfg.Command) == 0 {
+		if v2 {
+			if err := setupSelectedRelease(s.self, cfg, filepath.Join(cfg.Env[guestapi.WorkloadReleasesEnv], "versions", revision)); err != nil {
+				return err
+			}
+		}
+		s.revision = revision
 		s.active = true
 		return nil
 	}
@@ -335,7 +352,7 @@ func (s *Server) Activate() error {
 	if err != nil {
 		return err
 	}
-	s.proc, s.revision = p, revision
+	s.proc, s.revision, s.monitorWorkload = p, revision, v2
 	s.active = true
 	return nil
 }

@@ -240,3 +240,38 @@ func TestValidateHookLimitPerAgentAcrossEvents(t *testing.T) {
 		t.Fatal("65 Codex hooks spread across events accepted")
 	}
 }
+
+func TestV1alpha2CommandAndPorts(t *testing.T) {
+	const base = `{"apiVersion":"agents.cellbox.io/v1alpha2","kind":"AgentConfiguration","metadata":{"name":"runtime"},"spec":SPEC}`
+	for _, spec := range []string{
+		`{}`, `{"cmd":[]}`, `{"cmd":["bin/connector","--flag","a b"],"agents":{}}`,
+		`{"agents":{"codex":{"port":1},"claudeCode":{"port":65535}}}`,
+	} {
+		if _, err := Parse([]byte(strings.Replace(base, "SPEC", spec, 1))); err != nil {
+			t.Errorf("valid %s: %v", spec, err)
+		}
+	}
+	for _, spec := range []string{
+		`{"cmd":[""]}`, `{"cmd":["/bin/app"]}`, `{"cmd":["../app"]}`, `{"cmd":["bin/../app"]}`,
+		`{"cmd":["bin//app"]}`, `{"cmd":["bin\\app"]}`, `{"cmd":["app","a\u0000b"]}`,
+		`{"cmd":null}`, `{"agents":{"codex":{"port":null}}}`, `{"agents":{"codex":{"port":0}}}`,
+		`{"agents":{"codex":{"port":65536}}}`, `{"agents":{"claudeCode":{"port":-1}}}`,
+		`{"agents":{"codex":{"port":12},"claudeCode":{"port":12}}}`,
+	} {
+		if _, err := Parse([]byte(strings.Replace(base, "SPEC", spec, 1))); err == nil {
+			t.Errorf("accepted %s", spec)
+		}
+	}
+	for _, cmd := range [][]string{append([]string{"app"}, make([]string, 128)...), {"app", strings.Repeat("x", 8193)}} {
+		data, _ := json.Marshal(map[string]any{"apiVersion": Version2, "kind": "AgentConfiguration", "metadata": map[string]any{"name": "runtime"}, "spec": map[string]any{"cmd": cmd}})
+		if _, err := Parse(data); err == nil {
+			t.Error("accepted unbounded argv")
+		}
+	}
+	for _, spec := range []string{`{}`, `{"cmd":[],"agents":{"codex":{}}}`, `{"cmd":null,"agents":{"codex":{}}}`, `{"agents":{"codex":{"port":null}}}`, `{"agents":{"codex":{"port":42}}}`} {
+		data := strings.ReplaceAll(strings.Replace(base, "SPEC", spec, 1), "v1alpha2", "v1alpha1")
+		if _, err := Parse([]byte(data)); err == nil {
+			t.Errorf("v1alpha1 accepted %s", spec)
+		}
+	}
+}

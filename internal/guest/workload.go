@@ -26,17 +26,17 @@ func mountedWorkload(cfg guestapi.Config) bool {
 
 // The control plane owns both the per-Box selection and the immutable executables.
 // A release-native profile can boot directly from the published default.
-func (s *Server) selectedWorkload() (guestapi.Config, string, error) {
+func (s *Server) selectedWorkload() (guestapi.Config, string, bool, error) {
 	cfg := s.cfg
 	s.identityMu.Lock()
 	id := s.boxID
 	s.identityMu.Unlock()
 	root := cfg.Env[guestapi.WorkloadReleasesEnv]
 	if root == "" || id == "" {
-		return cfg, "", nil
+		return cfg, "", false, nil
 	}
 	if !boxIDPattern.MatchString(id) {
-		return cfg, "", errors.New("invalid workload Box ID")
+		return cfg, "", false, errors.New("invalid workload Box ID")
 	}
 	revision := cfg.HarnessRevision
 	if revision == "" {
@@ -46,32 +46,54 @@ func (s *Server) selectedWorkload() (guestapi.Config, string, error) {
 		}
 		if errors.Is(err, os.ErrNotExist) {
 			if mountedWorkload(cfg) {
-				return cfg, "", errors.New("no mounted workload has been published")
+				return cfg, "", false, errors.New("no mounted workload has been published")
 			}
-			return cfg, "", nil
+			return cfg, "", false, nil
 		}
 		if err != nil {
-			return cfg, "", err
+			return cfg, "", false, err
 		}
 		revision = strings.TrimSpace(string(b))
 	}
 	if !guestapi.ValidReleaseDigest(revision) {
-		return cfg, "", errors.New("invalid workload revision")
+		return cfg, "", false, errors.New("invalid workload revision")
 	}
-	entry := filepath.Join(root, "versions", revision, "launch")
+	release := filepath.Join(root, "versions", revision)
+	data, err := readWorkloadManifest(root, release)
+	if err != nil {
+		return cfg, "", false, err
+	}
+	if data != nil {
+		manifest, err := agentconfig.Parse(data)
+		if err != nil {
+			return cfg, "", false, err
+		}
+		if manifest.APIVersion == agentconfig.Version2 {
+			cfg.Command = slices.Clone(manifest.Spec.Cmd)
+			if len(cfg.Command) > 0 {
+				cfg.Command[0] = filepath.Join(release, cfg.Command[0])
+			}
+			if cfg.Env[guestapi.PlatformReleasesEnv] != "" {
+				cfg.Env = maps.Clone(cfg.Env)
+				cfg.Env[guestapi.BoxIDEnv] = id
+			}
+			return cfg, revision, true, nil
+		}
+	}
+	entry := filepath.Join(release, "launch")
 	st, err := os.Stat(entry)
 	if err != nil {
-		return cfg, "", err
+		return cfg, "", false, err
 	}
 	if !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 {
-		return cfg, "", errors.New("workload entry is not executable")
+		return cfg, "", false, errors.New("workload entry is not executable")
 	}
 	if cfg.Env[guestapi.PlatformReleasesEnv] != "" {
 		cfg.Env = maps.Clone(cfg.Env)
 		cfg.Env[guestapi.BoxIDEnv] = id
 	}
 	cfg.Command = []string{entry}
-	return cfg, revision, nil
+	return cfg, revision, false, nil
 }
 
 func (s *Server) updateWorkload(w http.ResponseWriter, r *http.Request) {
@@ -87,13 +109,17 @@ func (s *Server) updateWorkload(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cfg, revision, err := s.selectedWorkload()
+	cfg, revision, v2, err := s.selectedWorkload()
 	if err != nil || revision != req.Revision {
 		http.Error(w, "requested workload is not available", 422)
 		return
 	}
 	if !s.active {
 		http.Error(w, "workload has not been activated", 409)
+		return
+	}
+	if v2 && len(cfg.Command) == 0 && s.proc == nil && s.revision == revision {
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	if s.proc != nil {
@@ -113,13 +139,22 @@ func (s *Server) updateWorkload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.proc, s.revision = nil, ""
+	s.proc, s.revision, s.monitorWorkload = nil, "", false
+	if v2 && len(cfg.Command) == 0 {
+		if err := setupSelectedRelease(s.self, cfg, filepath.Join(cfg.Env[guestapi.WorkloadReleasesEnv], "versions", revision)); err != nil {
+			http.Error(w, "could not prepare workload", 500)
+			return
+		}
+		s.revision = revision
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	p, err := s.launch(cfg)
 	if err != nil {
 		http.Error(w, "could not start workload", 500)
 		return
 	}
-	s.proc, s.revision = p, revision
+	s.proc, s.revision, s.monitorWorkload = p, revision, v2
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -167,7 +202,7 @@ func (s *Server) toolRelease() (root, revision string, err error) {
 	revision = s.revision
 	s.mu.Unlock()
 	if revision == "" {
-		_, revision, err = s.selectedWorkload()
+		_, revision, _, err = s.selectedWorkload()
 	}
 	return s.cfg.Env[guestapi.WorkloadReleasesEnv], revision, err
 }
@@ -202,25 +237,67 @@ func (s *Server) toolExecutable(t guestapi.Tool) (string, error) {
 func setupWorkload(self string, cfg guestapi.Config) error {
 	root := cfg.Env[guestapi.WorkloadReleasesEnv]
 	legacy := cfg.Env[guestapi.WorkloadSetupEnv] == "true"
-	if root != "" && len(cfg.Command) == 1 {
-		release := filepath.Dir(cfg.Command[0])
-		if filepath.Dir(release) == filepath.Join(root, "versions") &&
-			guestapi.ValidReleaseDigest(filepath.Base(release)) && cfg.Command[0] == filepath.Join(release, "launch") {
-			manifest, err := readWorkloadManifest(root, release)
+	if root != "" && len(cfg.Command) != 0 {
+		rel, err := filepath.Rel(filepath.Join(root, "versions"), cfg.Command[0])
+		parts := strings.Split(rel, string(filepath.Separator))
+		if err == nil && len(parts) >= 2 && guestapi.ValidReleaseDigest(parts[0]) && filepath.IsLocal(rel) {
+			release := filepath.Join(root, "versions", parts[0])
+			data, err := readWorkloadManifest(root, release)
 			if err != nil {
 				return fmt.Errorf("read agent.yaml: %w", err)
 			}
-			var setup func() error
-			if legacy {
-				setup = func() error { return runProtectedSetup(self, root, release) }
+			if data != nil {
+				m, err := agentconfig.Parse(data)
+				if err != nil {
+					return fmt.Errorf("parse agent.yaml: %w", err)
+				}
+				if m.APIVersion == agentconfig.Version2 {
+					want := slices.Clone(m.Spec.Cmd)
+					if len(want) > 0 {
+						want[0] = filepath.Join(release, want[0])
+					}
+					if !slices.Equal(cfg.Command, want) {
+						return errors.New("workload command does not match selected manifest")
+					}
+				} else if len(cfg.Command) != 1 || cfg.Command[0] != filepath.Join(release, "launch") {
+					return errors.New("invalid legacy workload command")
+				}
+			} else if len(cfg.Command) != 1 || cfg.Command[0] != filepath.Join(release, "launch") {
+				return errors.New("invalid legacy workload command")
 			}
-			return configureSelectedWorkload(manifest, release, "/", setup)
+			return configureRelease(self, cfg, release, data)
 		}
 	}
 	if legacy {
 		return errors.New("workload setup requires a selected mounted release")
 	}
 	return nil
+}
+
+func setupSelectedRelease(self string, cfg guestapi.Config, release string) error {
+	data, err := readWorkloadManifest(cfg.Env[guestapi.WorkloadReleasesEnv], release)
+	if err != nil {
+		return err
+	}
+	if data == nil {
+		return errors.New("missing agent manifest")
+	}
+	m, err := agentconfig.Parse(data)
+	if err != nil {
+		return err
+	}
+	if m.APIVersion != agentconfig.Version2 || len(m.Spec.Cmd) != 0 {
+		return errors.New("selected manifest is not idle")
+	}
+	return configureRelease(self, cfg, release, data)
+}
+
+func configureRelease(self string, cfg guestapi.Config, release string, data []byte) error {
+	var setup func() error
+	if cfg.Env[guestapi.WorkloadSetupEnv] == "true" {
+		setup = func() error { return runProtectedSetup(self, cfg.Env[guestapi.WorkloadReleasesEnv], release) }
+	}
+	return configureSelectedWorkload(data, release, "/", setup)
 }
 
 // readWorkloadManifest returns verified bytes, or nil when the release has no manifest.

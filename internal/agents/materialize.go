@@ -130,6 +130,9 @@ func ValidateRelease(m agentconfig.Manifest, releaseRoot string) error {
 	if len(paths) != 0 {
 		paths["bin/node"] = true
 	}
+	if len(m.Spec.Cmd) != 0 {
+		paths[m.Spec.Cmd[0]] = true
+	}
 	for _, path := range slices.Sorted(maps.Keys(paths)) {
 		dir, err := directoryAt(root, filepath.Dir(path), false)
 		if err != nil {
@@ -148,6 +151,9 @@ func ValidateRelease(m agentconfig.Manifest, releaseRoot string) error {
 		}
 		if path == "bin/node" && mode&0111 == 0 {
 			return errors.New("release bin/node is not executable")
+		}
+		if len(m.Spec.Cmd) > 0 && path == m.Spec.Cmd[0] && mode&0111 == 0 {
+			return fmt.Errorf("release entry %s is not executable", path)
 		}
 	}
 	if c := m.Spec.Agents.ClaudeCode; c != nil {

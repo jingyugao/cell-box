@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"syscall"
@@ -776,7 +777,7 @@ func TestIndependentPlatformSelection(t *testing.T) {
 		if err != nil || directory != platform || revision != version {
 			t.Fatalf("tool selection %q %q: %v", directory, revision, err)
 		}
-		cfg, revision, err := s.selectedWorkload()
+		cfg, revision, _, err := s.selectedWorkload()
 		if err != nil || revision != h || cfg.Env[guestapi.BoxIDEnv] != s.boxID {
 			t.Fatalf("workload selection %q: %v", revision, err)
 		}
@@ -805,14 +806,14 @@ func TestPinnedHarnessIgnoresMutableWorkloadSelection(t *testing.T) {
 		Command: []string{guestapi.Binary, "mounted-workload"}, HarnessRevision: pinned,
 		Env: map[string]string{guestapi.WorkloadReleasesEnv: root, guestapi.ReleaseToolsEnv: "tool"},
 	}}
-	cfg, revision, err := s.selectedWorkload()
+	cfg, revision, _, err := s.selectedWorkload()
 	if err != nil || revision != pinned || len(cfg.Command) != 1 || cfg.Command[0] != entry {
 		t.Fatalf("pinned workload selected %q with command %v: %v", revision, cfg.Command, err)
 	}
 	if err := os.Remove(entry); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.selectedWorkload(); !os.IsNotExist(err) {
+	if _, _, _, err := s.selectedWorkload(); !os.IsNotExist(err) {
 		t.Fatalf("missing pinned workload must fail: %v", err)
 	}
 }
@@ -974,6 +975,10 @@ func TestGuestConfiguresReadOnlyMountedRelease(t *testing.T) {
 	revision := strings.Repeat("d", 64)
 	release := "/releases/versions/" + revision
 	badRelease := "/releases/versions/" + strings.Repeat("e", 64)
+	idleRelease := "/releases/versions/" + strings.Repeat("f", 64)
+	cmdRelease := "/releases/versions/" + strings.Repeat("a", 64)
+	idleManifest := `{"apiVersion":"agents.cellbox.io/v1alpha2","kind":"AgentConfiguration","metadata":{"name":"idle"},"spec":{}}`
+	cmdManifest := `{"apiVersion":"agents.cellbox.io/v1alpha2","kind":"AgentConfiguration","metadata":{"name":"cmd"},"spec":{"cmd":["bin/app","a b"],"agents":{"codex":{"port":1234},"claudeCode":{"port":5678}}}}`
 	if os.Getenv(child) == "" {
 		scratch := t.TempDir()
 		for selected, manifest := range map[string]string{release: mountedManifest, badRelease: duplicateKindManifest} {
@@ -989,6 +994,19 @@ func TestGuestConfiguresReadOnlyMountedRelease(t *testing.T) {
 				if err := os.WriteFile(path, []byte(content), mode); err != nil {
 					t.Fatal(err)
 				}
+			}
+		}
+		for path, content := range map[string]string{idleRelease + "/agent.yaml": idleManifest, cmdRelease + "/agent.yaml": cmdManifest, cmdRelease + "/bin/app": "#!/bin/sh\n"} {
+			path = filepath.Join(scratch, path)
+			if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+				t.Fatal(err)
+			}
+			mode := os.FileMode(0644)
+			if strings.HasSuffix(path, "/bin/app") {
+				mode = 0755
+			}
+			if err := os.WriteFile(path, []byte(content), mode); err != nil {
+				t.Fatal(err)
 			}
 		}
 		cmd := exec.Command(os.Args[0], "-test.run=^TestGuestConfiguresReadOnlyMountedRelease$")
@@ -1035,6 +1053,44 @@ func TestGuestConfiguresReadOnlyMountedRelease(t *testing.T) {
 	if err != nil || !strings.Contains(string(data), "'"+release+"/bin/node' '"+release+"/hooks/link.mjs'") {
 		t.Fatalf("Guest native config: %s, %v", data, err)
 	}
+	for _, tc := range []struct {
+		release string
+		idle    bool
+	}{{idleRelease, true}, {cmdRelease, false}} {
+		config := guestapi.Config{Env: map[string]string{guestapi.WorkloadReleasesEnv: "/releases"}, HarnessRevision: filepath.Base(tc.release)}
+		s := &Server{cfg: config, boxID: "box-1"}
+		calls := 0
+		s.launch = func(c guestapi.Config) (*os.Process, error) {
+			calls++
+			if err := setupWorkload("", c); err != nil {
+				return nil, err
+			}
+			if !reflect.DeepEqual(c.Command, []string{cmdRelease + "/bin/app", "a b"}) {
+				return nil, fmt.Errorf("bad argv: %q", c.Command)
+			}
+			return os.FindProcess(os.Getpid())
+		}
+		if !tc.idle {
+			bad := config
+			bad.Command = []string{cmdRelease + "/bin/app", "tampered"}
+			if err := setupWorkload("", bad); err == nil {
+				t.Fatal("accepted altered manifest argv")
+			}
+		}
+		if err := s.Activate(); err != nil {
+			t.Fatalf("activate %s: %v", tc.release, err)
+		}
+		if err := s.Activate(); err != nil {
+			t.Fatalf("repeat activate: %v", err)
+		}
+		wantCalls := 1
+		if tc.idle {
+			wantCalls = 0
+		}
+		if !s.active || s.revision != filepath.Base(tc.release) || (s.proc == nil) != tc.idle || calls != wantCalls {
+			t.Fatalf("wrong state: %#v calls=%d", s, calls)
+		}
+	}
 	bad := cfg
 	bad.Command = []string{badRelease + "/launch"}
 	var mount unix.Statfs_t
@@ -1045,5 +1101,21 @@ func TestGuestConfiguresReadOnlyMountedRelease(t *testing.T) {
 	var parseErr *yaml.TypeError
 	if proc != nil || !errors.As(err, &parseErr) {
 		t.Fatalf("malformed verified release reached launch: process=%v, error=%v", proc, err)
+	}
+}
+
+func TestV2WorkloadExitIsObservable(t *testing.T) {
+	cmd := exec.Command("/bin/true")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{active: true, monitorWorkload: true, proc: cmd.Process}
+	if err := s.Activate(); err == nil {
+		t.Fatal("exited workload reported active")
+	}
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, httptest.NewRequest("GET", "/healthz", nil))
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "workload failed") {
+		t.Fatalf("health: %d %s", w.Code, w.Body.String())
 	}
 }

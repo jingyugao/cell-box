@@ -407,3 +407,49 @@ func TestMaterializeRefusesUnsafeExistingDestination(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateReleaseCommand(t *testing.T) {
+	m, err := agentconfig.Parse([]byte(`{"apiVersion":"agents.cellbox.io/v1alpha2","kind":"AgentConfiguration","metadata":{"name":"test"},"spec":{"cmd":["bin/app","a b"]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	entry := filepath.Join(root, "bin/app")
+	if err := os.WriteFile(entry, nil, 0555); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRelease(m, root); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(entry, 0444); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRelease(m, root); err == nil {
+		t.Error("accepted non-executable")
+	}
+	if err := os.Remove(entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(entry, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRelease(m, root); err == nil {
+		t.Error("accepted directory")
+	}
+	if err := os.Remove(entry); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, nil, 0555); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRelease(m, root); err == nil {
+		t.Error("accepted symlink escape")
+	}
+}
