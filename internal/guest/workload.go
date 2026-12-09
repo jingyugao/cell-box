@@ -68,6 +68,21 @@ func (s *Server) selectedWorkloadAt(selectorDir string) (guestapi.Config, string
 	if !guestapi.ValidReleaseDigest(revision) {
 		return cfg, "", false, errors.New("invalid workload revision")
 	}
+	return s.workloadRevision(revision)
+}
+
+// workloadRevision resolves a specific immutable release without consulting or
+// changing the control-plane selector. Callers must validate a candidate before
+// stopping the currently running workload.
+func (s *Server) workloadRevision(revision string) (guestapi.Config, string, bool, error) {
+	cfg := s.cfg
+	s.identityMu.Lock()
+	id := s.boxID
+	s.identityMu.Unlock()
+	root := cfg.Env[guestapi.WorkloadReleasesEnv]
+	if root == "" || !boxIDPattern.MatchString(id) || !guestapi.ValidReleaseDigest(revision) {
+		return cfg, "", false, errors.New("invalid workload revision or Box identity")
+	}
 	release := filepath.Join(root, "versions", revision)
 	data, err := readWorkloadManifest(root, release)
 	if err != nil {
@@ -106,6 +121,31 @@ func (s *Server) selectedWorkloadAt(selectorDir string) (guestapi.Config, string
 	return cfg, revision, false, nil
 }
 
+// prepareWorkloadRevision performs the v1alpha2 preflight without changing the
+// selector, process or materialized configuration.
+func (s *Server) prepareWorkloadRevision(revision string) (guestapi.Config, bool, error) {
+	cfg, _, v2, err := s.workloadRevision(revision)
+	if err != nil {
+		return cfg, false, err
+	}
+	if v2 {
+		root := cfg.Env[guestapi.WorkloadReleasesEnv]
+		release := filepath.Join(root, "versions", revision)
+		data, err := readWorkloadManifest(root, release)
+		if err != nil {
+			return cfg, false, err
+		}
+		manifest, err := agentconfig.Parse(data)
+		if err == nil {
+			err = agents.ValidateRelease(manifest, release)
+		}
+		if err != nil {
+			return cfg, false, err
+		}
+	}
+	return cfg, v2, nil
+}
+
 func (s *Server) updateWorkload(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Revision string `json:"revision"`
@@ -131,21 +171,10 @@ func (s *Server) updateWorkload(w http.ResponseWriter, r *http.Request) {
 	// Validate the whole v1alpha2 release before touching the running command.
 	// Starting it also validates, but that is too late once the old process has
 	// been stopped. Keep the second validation at materialization time.
-	if v2 {
-		release := filepath.Join(cfg.Env[guestapi.WorkloadReleasesEnv], "versions", revision)
-		data, err := readWorkloadManifest(cfg.Env[guestapi.WorkloadReleasesEnv], release)
-		if err != nil {
-			http.Error(w, "requested workload is not available", 422)
-			return
-		}
-		manifest, err := agentconfig.Parse(data)
-		if err == nil {
-			err = agents.ValidateRelease(manifest, release)
-		}
-		if err != nil {
-			http.Error(w, "requested workload failed validation", 422)
-			return
-		}
+	cfg, v2, err = s.prepareWorkloadRevision(revision)
+	if err != nil {
+		http.Error(w, "requested workload failed validation", 422)
+		return
 	}
 	if v2 && len(cfg.Command) == 0 && !s.workloadFailed && !s.monitorWorkload && s.proc == nil && s.revision == revision {
 		w.WriteHeader(http.StatusNoContent)

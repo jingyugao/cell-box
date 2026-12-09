@@ -1309,6 +1309,22 @@ func main() { if err := os.WriteFile("/workspace/started", []byte(fmt.Sprintf("%
 	if _, selected, _, err := selectorGuest.selectedWorkload(); err != nil || selected != good {
 		t.Fatalf("actual Guest selector path: %q, %v", selected, err)
 	}
+	// Resolving a different candidate must not require publishing it first.
+	if _, candidate, v2, err := selectorGuest.workloadRevision(bad); err != nil || candidate != bad || !v2 {
+		t.Fatalf("explicit candidate resolution: %q, v2=%v, %v", candidate, v2, err)
+	}
+	if _, selected, _, err := selectorGuest.selectedWorkload(); err != nil || selected != good {
+		t.Fatalf("candidate resolution changed active selector: %q, %v", selected, err)
+	}
+	if _, _, _, err := selectorGuest.workloadRevision("../invalid"); err == nil {
+		t.Fatal("invalid explicit candidate accepted")
+	}
+	if _, _, err := selectorGuest.prepareWorkloadRevision(bad); err == nil {
+		t.Fatal("explicit candidate preflight accepted unsafe executable")
+	}
+	if _, v2, err := selectorGuest.prepareWorkloadRevision(idle); err != nil || !v2 {
+		t.Fatalf("explicit idle candidate preflight: v2=%v, %v", v2, err)
+	}
 	invalidDirs := []string{badDir}
 	if os.Getenv("CELLBOX_TEST_DIRECTORY_ACL") == "1" {
 		invalidDirs = append(invalidDirs, badACL)
@@ -1407,6 +1423,21 @@ func main() { if err := os.WriteFile("/workspace/started", []byte(fmt.Sprintf("%
 	m.processMu.Lock()
 	runningPID := m.process.Pid
 	m.processMu.Unlock()
+	if _, _, err := selectorGuest.prepareWorkloadRevision(bad); err == nil {
+		t.Fatal("invalid unpublished candidate passed preflight")
+	}
+	if _, _, err := selectorGuest.prepareWorkloadRevision(idle); err != nil {
+		t.Fatalf("valid unpublished candidate failed preflight: %v", err)
+	}
+	m.processMu.Lock()
+	preparedPID := m.workloadPIDLocked()
+	m.processMu.Unlock()
+	if preparedPID != runningPID {
+		t.Fatalf("candidate preflight changed active PID: got %d, want %d", preparedPID, runningPID)
+	}
+	if _, selected, _, err := selectorGuest.selectedWorkload(); err != nil || selected != good {
+		t.Fatalf("candidate preflight changed active selector: %q, %v", selected, err)
+	}
 	for _, rev := range append([]string{bad}, invalidDirs...) {
 		update(rev, 422)
 		m.processMu.Lock()
