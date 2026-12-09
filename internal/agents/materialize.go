@@ -83,25 +83,51 @@ func openTrusted(base int, name string, flags uint64) (*os.File, os.FileInfo, er
 }
 
 func directoryAt(root *os.File, path string, create bool) (*os.File, error) {
-	dir, _, err := openTrusted(int(root.Fd()), ".", unix.O_DIRECTORY)
+	return directoryAtChecked(root, path, create, nil)
+}
+
+func directoryAtChecked(root *os.File, path string, create bool, check func(*os.File, os.FileInfo) error) (*os.File, error) {
+	dir, info, err := openTrusted(int(root.Fd()), ".", unix.O_DIRECTORY)
+	if err == nil && check != nil {
+		if err = check(dir, info); err != nil {
+			dir.Close()
+			return nil, err
+		}
+	}
 	if err != nil || path == "." {
 		return dir, err
 	}
 	for part := range strings.SplitSeq(path, "/") {
 		fd := int(dir.Fd())
-		next, _, err := openTrusted(fd, part, unix.O_DIRECTORY)
+		next, info, err := openTrusted(fd, part, unix.O_DIRECTORY)
 		if create && errors.Is(err, os.ErrNotExist) {
 			if err = unix.Mkdirat(fd, part, 0755); err == nil || errors.Is(err, os.ErrExist) {
-				next, _, err = openTrusted(fd, part, unix.O_DIRECTORY)
+				next, info, err = openTrusted(fd, part, unix.O_DIRECTORY)
 			}
 		}
 		dir.Close()
 		if err != nil {
 			return nil, err
 		}
+		if check != nil {
+			if err := check(next, info); err != nil {
+				next.Close()
+				return nil, err
+			}
+		}
 		dir = next
 	}
 	return dir, nil
+}
+
+// The Agent identity is configurable; require every class to have execute or
+// search permission and reject ACLs that can override those mode bits.
+func checkAgentExecute(f *os.File, info os.FileInfo) error {
+	_, aclErr := unix.Fgetxattr(int(f.Fd()), "system.posix_acl_access", nil)
+	if info.Mode().Perm()&0111 != 0111 || (aclErr != unix.ENODATA && aclErr != unix.ENOTSUP && aclErr != unix.EOPNOTSUPP) {
+		return fmt.Errorf("%s must be executable by all permission classes without an extended ACL", f.Name())
+	}
+	return nil
 }
 
 // ValidateRelease checks all executable inputs before a legacy setup entry is
@@ -134,7 +160,12 @@ func ValidateRelease(m agentconfig.Manifest, releaseRoot string) error {
 		paths[m.Spec.Cmd[0]] = true
 	}
 	for _, path := range slices.Sorted(maps.Keys(paths)) {
-		dir, err := directoryAt(root, filepath.Dir(path), false)
+		isCmd := len(m.Spec.Cmd) > 0 && path == m.Spec.Cmd[0]
+		var checkDir func(*os.File, os.FileInfo) error
+		if isCmd {
+			checkDir = checkAgentExecute
+		}
+		dir, err := directoryAtChecked(root, filepath.Dir(path), false, checkDir)
 		if err != nil {
 			return fmt.Errorf("verify release entry %s: %w", path, err)
 		}
@@ -144,13 +175,10 @@ func ValidateRelease(m agentconfig.Manifest, releaseRoot string) error {
 			return fmt.Errorf("verify release entry %s: %w", path, err)
 		}
 		mode := info.Mode().Perm()
-		if len(m.Spec.Cmd) > 0 && path == m.Spec.Cmd[0] {
-			// Require every permission class to execute, independent of the
-			// configured Agent UID/GID. An extended ACL could override this.
-			_, aclErr := unix.Fgetxattr(int(f.Fd()), "system.posix_acl_access", nil)
-			if mode&0111 != 0111 || (aclErr != unix.ENODATA && aclErr != unix.ENOTSUP && aclErr != unix.EOPNOTSUPP) {
+		if isCmd {
+			if err := checkAgentExecute(f, info); err != nil {
 				f.Close()
-				return fmt.Errorf("release entry %s must be executable by all permission classes without an extended ACL", path)
+				return fmt.Errorf("verify release entry %s: %w", path, err)
 			}
 		}
 		f.Close()

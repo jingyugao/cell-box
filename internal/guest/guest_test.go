@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +26,7 @@ import (
 	"time"
 
 	"github.com/jingyugao/cell-box/api/agentconfig"
+	"github.com/jingyugao/cell-box/internal/agents"
 	"github.com/jingyugao/cell-box/internal/archivelimits"
 	"github.com/jingyugao/cell-box/internal/guestapi"
 	"golang.org/x/sys/unix"
@@ -1131,6 +1133,7 @@ func TestReadOnlyReleaseActivateSwitchAndWorkerHandoff(t *testing.T) {
 	const child = "CELLBOX_TEST_REAL_RELEASE_CHILD"
 	const root = "/var/lib/cellbox/shared/releases"
 	good, bad, idle := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)
+	badDir, badACL := strings.Repeat("d", 64), strings.Repeat("e", 64)
 	if os.Getenv(child) == "" {
 		scratch := t.TempDir()
 		if err := os.Chmod(scratch, 0755); err != nil {
@@ -1163,7 +1166,8 @@ func main() { if err := os.WriteFile("/workspace/started", []byte(fmt.Sprintf("%
 		if err := os.WriteFile(source, []byte(program), 0644); err != nil {
 			t.Fatal(err)
 		}
-		for _, rev := range []string{good, bad, idle} {
+		aclSupported := true
+		for _, rev := range []string{good, bad, idle, badDir, badACL} {
 			release := filepath.Join(scratch, root, "versions", rev)
 			if err := os.MkdirAll(filepath.Join(release, "bin"), 0755); err != nil {
 				t.Fatal(err)
@@ -1183,11 +1187,40 @@ func main() { if err := os.WriteFile("/workspace/started", []byte(fmt.Sprintf("%
 						t.Fatal(err)
 					}
 				}
+				if rev == badDir {
+					if err := os.Chmod(filepath.Join(release, "bin"), 0700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if rev == badACL {
+					acl := make([]byte, 4+5*8)
+					binary.LittleEndian.PutUint32(acl, 2)
+					for i, e := range []struct {
+						tag, perm uint16
+						id        uint32
+					}{{1, 7, ^uint32(0)}, {2, 4, 11000}, {4, 5, ^uint32(0)}, {16, 5, ^uint32(0)}, {32, 5, ^uint32(0)}} {
+						p := acl[4+i*8:]
+						binary.LittleEndian.PutUint16(p, e.tag)
+						binary.LittleEndian.PutUint16(p[2:], e.perm)
+						binary.LittleEndian.PutUint32(p[4:], e.id)
+					}
+					if err := unix.Setxattr(filepath.Join(release, "bin"), "system.posix_acl_access", acl, 0); err != nil {
+						if err != unix.ENOTSUP && err != unix.EOPNOTSUPP {
+							t.Fatal(err)
+						}
+						aclSupported = false
+						t.Logf("directory ACL unsupported: %v", err)
+					}
+				}
 			}
 		}
 		cmd := exec.Command(os.Args[0], "-test.run=^TestReadOnlyReleaseActivateSwitchAndWorkerHandoff$")
 		cmd.Dir = scratch
 		cmd.Env = append(os.Environ(), child+"=1")
+		if aclSupported {
+			cmd.Env = append(cmd.Env, "CELLBOX_TEST_DIRECTORY_ACL=1")
+			t.Log("directory access ACL fixture enabled")
+		}
 		cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWNS}
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("private Guest: %v\n%s", err, out)
@@ -1212,6 +1245,29 @@ func main() { if err := os.WriteFile("/workspace/started", []byte(fmt.Sprintf("%
 	}
 	if err := unix.Mount("", versions, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
 		t.Fatal(err)
+	}
+	invalidDirs := []string{badDir}
+	if os.Getenv("CELLBOX_TEST_DIRECTORY_ACL") == "1" {
+		invalidDirs = append(invalidDirs, badACL)
+	}
+	manifest, err := agentconfig.Parse([]byte(`{"apiVersion":"agents.cellbox.io/v1alpha2","kind":"AgentConfiguration","metadata":{"name":"runtime"},"spec":{"cmd":["bin/app","a b"]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rev := range invalidDirs {
+		if err := agents.ValidateRelease(manifest, versions+"/"+rev); err == nil || !strings.Contains(err.Error(), "bin must be executable by all permission classes without an extended ACL") {
+			t.Fatalf("unsafe directory preflight for %s: %v", rev, err)
+		}
+		// Confirm the kernel denies the actual Agent identity, independently of preflight.
+		cmd := exec.Command(versions + "/" + rev + "/bin/app")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 11000, Gid: 11000, NoSetGroups: true}}
+		if err := cmd.Start(); !errors.Is(err, syscall.EACCES) {
+			if err == nil {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+			}
+			t.Fatalf("Agent execution for %s: expected EACCES, got %v", rev, err)
+		}
 	}
 	selectRelease := func(rev string) {
 		t.Helper()
@@ -1296,6 +1352,26 @@ func main() { if err := os.WriteFile("/workspace/started", []byte(fmt.Sprintf("%
 		t.Fatal("crashed workload was not reaped")
 	}
 	check("GET", "/healthz", nil, 503)
+	if err := os.Remove("/workspace/started"); err != nil {
+		t.Fatal(err)
+	}
+	for _, rev := range invalidDirs {
+		selectRelease(rev)
+		got := request(forward, "PUT", "/v1/workload", strings.NewReader(`{"revision":"`+rev+`"}`))
+		if got.Code != 500 {
+			t.Fatalf("unsafe directory release %s: %d %s", rev, got.Code, got.Body)
+		}
+		m.processMu.Lock()
+		pid := m.workloadPIDLocked()
+		m.processMu.Unlock()
+		if pid != 0 {
+			t.Fatalf("unsafe directory release %s started PID %d", rev, pid)
+		}
+		if _, err := os.Stat("/workspace/started"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unsafe directory release %s wrote startup marker: %v", rev, err)
+		}
+		check("GET", "/healthz", nil, 503)
+	}
 	update(bad, 500)
 	check("GET", "/healthz", nil, 503)
 	check("POST", "/v1/activate", nil, 409)

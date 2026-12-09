@@ -410,15 +410,18 @@ func TestMaterializeRefusesUnsafeExistingDestination(t *testing.T) {
 }
 
 func TestValidateReleaseCommand(t *testing.T) {
-	m, err := agentconfig.Parse([]byte(`{"apiVersion":"agents.cellbox.io/v1alpha2","kind":"AgentConfiguration","metadata":{"name":"test"},"spec":{"cmd":["bin/app","a b"]}}`))
+	m, err := agentconfig.Parse([]byte(`{"apiVersion":"agents.cellbox.io/v1alpha2","kind":"AgentConfiguration","metadata":{"name":"test"},"spec":{"cmd":["bin/nested/app","a b"]}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	root := t.TempDir()
-	if err := os.Mkdir(filepath.Join(root, "bin"), 0755); err != nil {
+	if err := os.Chmod(root, 0755); err != nil {
 		t.Fatal(err)
 	}
-	entry := filepath.Join(root, "bin/app")
+	if err := os.MkdirAll(filepath.Join(root, "bin/nested"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	entry := filepath.Join(root, "bin/nested/app")
 	if err := os.WriteFile(entry, nil, 0555); err != nil {
 		t.Fatal(err)
 	}
@@ -450,6 +453,37 @@ func TestValidateReleaseCommand(t *testing.T) {
 		}
 	} else if err != unix.ENOTSUP && err != unix.EOPNOTSUPP {
 		t.Fatal(err)
+	}
+	for _, dir := range []string{root, filepath.Join(root, "bin"), filepath.Join(root, "bin/nested")} {
+		for _, mode := range []os.FileMode{0700, 0745, 0754, 0655} {
+			if err := os.Chmod(dir, mode); err != nil {
+				t.Fatal(err)
+			}
+			if err := ValidateRelease(m, root); err == nil {
+				t.Errorf("accepted directory %s mode %04o", dir, mode)
+			}
+		}
+		if err := os.Chmod(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Setxattr(dir, "system.posix_acl_access", acl, 0); err == nil {
+			if err := ValidateRelease(m, root); err == nil {
+				t.Errorf("accepted directory %s with an extended ACL", dir)
+			}
+			if err := unix.Removexattr(dir, "system.posix_acl_access"); err != nil {
+				t.Fatal(err)
+			}
+		} else if err != unix.ENOTSUP && err != unix.EOPNOTSUPP {
+			t.Fatal(err)
+		} else {
+			t.Logf("directory ACL unsupported for %s: %v", dir, err)
+		}
+		if err := os.Chmod(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ValidateRelease(m, root); err != nil {
+		t.Fatalf("normal directories rejected: %v", err)
 	}
 	for _, mode := range []os.FileMode{0544, 0454, 0445, 0554} {
 		if err := os.Chmod(entry, mode); err != nil {
