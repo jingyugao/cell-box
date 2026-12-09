@@ -236,8 +236,13 @@ func chownWorkspaceTree(root string, owner guestapi.Identity) error {
 }
 
 func startWorkload(self string, c guestapi.Config) (*os.Process, error) {
+	proc, _, err := startWorkloadWithWait(self, c)
+	return proc, err
+}
+
+func startWorkloadWithWait(self string, c guestapi.Config) (*os.Process, <-chan struct{}, error) {
 	if err := setupWorkload(self, c); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	cmd := exec.Command(self, append([]string{"__child"}, c.Command...)...)
 	cmd.Dir = c.Workspace
@@ -252,10 +257,11 @@ func startWorkload(self string, c guestapi.Config) (*os.Process, error) {
 	cmd.Stderr = os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: c.Agent.UID, Gid: c.Agent.GID, NoSetGroups: os.Geteuid() != 0}, Setpgid: true, Pdeathsig: syscall.SIGKILL}
 	if err := cmd.Start(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	go func() { _ = cmd.Wait() }()
-	return cmd.Process, nil
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
+	return cmd.Process, done, nil
 }
 
 type peerListener struct {

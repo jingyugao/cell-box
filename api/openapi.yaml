@@ -2253,7 +2253,7 @@ paths:
                 buildCommand: {type: string, maxLength: 65536}
                 runCommand: {type: string, maxLength: 65536, description: One literal docker run command parsed using the existing image run-command contract.}
                 harnessImage: {type: string, description: Immutable repository@sha256 reference within the profile's trusted harnessRepository. Installs the Harness into the shared mount and pins its bundle digest. Mutually exclusive with harnessRevision.}
-                harnessRevision: {type: string, pattern: '^[0-9a-f]{64}$', description: Selects an already published release. AgentConfiguration agents.cellbox.io/v1alpha2 supports optional spec.cmd argv (a release-relative executable; absent or empty means idle) and optional distinct spec.agents.codex.port and spec.agents.claudeCode.port values from 1 to 65535. Ports declare local interfaces and do not start processes. v1alpha1 continues to use launch. Use either harnessRevision or harnessImage on a mounted Guest or local-runsc profile.}
+                harnessRevision: {type: string, pattern: '^[0-9a-f]{64}$', description: Selects an already published release. AgentConfiguration agents.cellbox.io/v1alpha2 supports optional spec.cmd argv (a release-relative executable; absent or empty means idle; JSON-encoded argv is limited to 1048576 bytes) and optional distinct spec.agents.codex.port and spec.agents.claudeCode.port values from 1 to 65535. Ports declare local interfaces and do not start processes. v1alpha1 continues to use launch. Use either harnessRevision or harnessImage on a mounted Guest or local-runsc profile.}
                 platform: {type: string}
                 warmSlots: {type: integer, minimum: 0, maximum: 1024}
       responses:

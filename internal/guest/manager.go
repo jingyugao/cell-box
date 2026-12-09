@@ -71,6 +71,7 @@ type guestManager struct {
 	busy            int
 	processMu       sync.Mutex
 	process         *os.Process
+	processDone     <-chan struct{}
 	command         []string
 }
 
@@ -142,6 +143,10 @@ func ServeManaged(cfg guestapi.Config, self string, staged bool) error {
 }
 
 func (m *guestManager) forward(w http.ResponseWriter, r *http.Request, tool bool) {
+	if r.URL.Path == "/__worker/ready" {
+		http.NotFound(w, r)
+		return
+	}
 	change := lifecycleChange(r) || r.Method == "POST" && r.URL.Path == "/v1/restore"
 	if change {
 		m.change.RLock()
@@ -296,11 +301,17 @@ func (m *guestManager) install(binary, revision string) error {
 	client := &http.Client{Transport: g.transport, Timeout: 300 * time.Millisecond}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) && g.alive() {
-		res, e := client.Get("http://worker/healthz")
+		res, e := client.Get("http://worker/__worker/ready")
+		if e == nil && (res.StatusCode != 200 || res.Header.Get("X-Cellbox-Worker-ABI") != workerABI) {
+			res.Body.Close()
+			// Older signed workers use /healthz for the ABI handshake. Its
+			// workload failure status must not prevent worker recovery.
+			res, e = client.Get("http://worker/healthz")
+		}
 		if e == nil {
 			io.Copy(io.Discard, io.LimitReader(res.Body, 1024))
 			res.Body.Close()
-			if res.StatusCode == 200 && res.Header.Get("X-Cellbox-Worker-ABI") == workerABI {
+			if (res.StatusCode == 200 || res.StatusCode == 503) && res.Header.Get("X-Cellbox-Worker-ABI") == workerABI {
 				m.mu.Lock()
 				old := m.current
 				m.current = g

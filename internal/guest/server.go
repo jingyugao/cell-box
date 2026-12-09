@@ -21,22 +21,24 @@ import (
 )
 
 type Server struct {
-	cfg             guestapi.Config
-	self            string
-	launch          func(guestapi.Config) (*os.Process, error)
-	tools           map[string]compiledTool
-	staged          bool
-	mu              sync.Mutex
-	active          bool
-	restoring       bool
-	busy            int
-	revision        string
-	proc            *os.Process
-	monitorWorkload bool
-	proxyTransport  *http.Transport
-	identityMu      sync.Mutex
-	identity        string
-	boxID           string
+	cfg                 guestapi.Config
+	self                string
+	launch              func(guestapi.Config) (*os.Process, error)
+	workloadRunning     func() (bool, error)
+	stopManagedWorkload func() error
+	tools               map[string]compiledTool
+	staged              bool
+	mu                  sync.Mutex
+	active              bool
+	restoring           bool
+	busy                int
+	revision            string
+	proc                *os.Process
+	monitorWorkload     bool
+	proxyTransport      *http.Transport
+	identityMu          sync.Mutex
+	identity            string
+	boxID               string
 }
 
 func NewServer(c guestapi.Config, self string, staged bool) (*Server, error) {
@@ -58,7 +60,8 @@ func (s *Server) Handler() http.Handler {
 			w.Header().Set(guestapi.InstanceIDHeader, instanceID)
 		}
 		s.mu.Lock()
-		failed := s.monitorWorkload && (s.proc == nil || s.proc.Signal(unix.Signal(0)) != nil)
+		running, err := s.workloadAlive()
+		failed := s.monitorWorkload && (err != nil || !running)
 		s.mu.Unlock()
 		if failed {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "workload failed"})
@@ -82,6 +85,17 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/tools/{id}", s.toolHandler)
 	mux.HandleFunc("/proxy/", s.proxyHandler)
 	return s.checkInstanceID(mux)
+}
+
+// workloadAlive is called with s.mu held. Managed workers ask the process owner.
+func (s *Server) workloadAlive() (bool, error) {
+	if !s.monitorWorkload {
+		return false, nil
+	}
+	if s.workloadRunning != nil {
+		return s.workloadRunning()
+	}
+	return s.proc != nil && s.proc.Signal(unix.Signal(0)) == nil, nil
 }
 
 func (s *Server) instanceID() string {
@@ -326,7 +340,8 @@ func (s *Server) Activate() error {
 	defer s.mu.Unlock()
 	if s.active || s.restoring {
 		if s.active {
-			if s.monitorWorkload && (s.proc == nil || s.proc.Signal(unix.Signal(0)) != nil) {
+			running, err := s.workloadAlive()
+			if s.monitorWorkload && (err != nil || !running) {
 				return errors.New("workload has exited")
 			}
 			return nil

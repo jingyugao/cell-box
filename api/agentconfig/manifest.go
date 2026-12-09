@@ -174,6 +174,8 @@ const (
 	Version1         = "agents.cellbox.io/v1alpha1"
 	Version2         = "agents.cellbox.io/v1alpha2"
 	maxHooksPerAgent = 64
+	// MaxCmdJSONBytes limits the JSON-encoded argv, including escaping.
+	MaxCmdJSONBytes = 1 << 20
 )
 
 var namePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
@@ -199,6 +201,10 @@ func (m Manifest) Validate() error {
 		if len(arg) > 8192 || strings.ContainsRune(arg, 0) {
 			return errors.New("invalid cmd argument")
 		}
+	}
+	encoded, err := json.Marshal(m.Spec.Cmd)
+	if err != nil || len(encoded) > MaxCmdJSONBytes {
+		return errors.New("JSON-encoded cmd exceeds size limit")
 	}
 	if len(m.Spec.Cmd) > 0 && (m.Spec.Cmd[0] == "." || !fs.ValidPath(m.Spec.Cmd[0]) || strings.ContainsAny(m.Spec.Cmd[0], "\\\x00\r\n")) {
 		return errors.New("cmd executable must be a relative release path")

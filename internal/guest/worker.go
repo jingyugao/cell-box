@@ -16,9 +16,9 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
-	"syscall"
 	"time"
 
+	"github.com/jingyugao/cell-box/api/agentconfig"
 	"github.com/jingyugao/cell-box/internal/guestapi"
 )
 
@@ -64,7 +64,7 @@ func ServeWorker(input io.Reader) error {
 	if err != nil {
 		return err
 	}
-	ctl := &http.Client{Transport: unixTransport(filepath.Join(w.Directory, "control")), Timeout: 5 * time.Second}
+	ctl := &http.Client{Transport: unixTransport(filepath.Join(w.Directory, "control")), Timeout: 8 * time.Second}
 	s.launch = func(cfg guestapi.Config) (*os.Process, error) {
 		body, err := json.Marshal(cfg.Command)
 		if err != nil {
@@ -79,7 +79,38 @@ func ServeWorker(input io.Reader) error {
 		if res.StatusCode != 200 || json.NewDecoder(res.Body).Decode(&pid) != nil || pid <= 0 {
 			return nil, errors.New("workload launch failed")
 		}
-		return os.FindProcess(pid)
+		// PID is only an opaque presence marker; the supervisor owns the process.
+		return &os.Process{Pid: pid}, nil
+	}
+	s.workloadRunning = func() (bool, error) {
+		res, err := ctl.Get("http://supervisor/process")
+		if err != nil {
+			return false, err
+		}
+		defer res.Body.Close()
+		var running bool
+		if res.StatusCode != http.StatusOK {
+			return false, errors.New("workload status unavailable")
+		}
+		if err := json.NewDecoder(res.Body).Decode(&running); err != nil {
+			return false, err
+		}
+		return running, nil
+	}
+	s.stopManagedWorkload = func() error {
+		req, err := http.NewRequest(http.MethodDelete, "http://supervisor/process", nil)
+		if err != nil {
+			return err
+		}
+		res, err := ctl.Do(req)
+		if err != nil {
+			return err
+		}
+		defer res.Body.Close()
+		if res.StatusCode != http.StatusNoContent {
+			return errors.New("workload stop failed")
+		}
+		return nil
 	}
 	statePath := filepath.Join(w.Directory, "state")
 	var stateMu sync.Mutex
@@ -109,10 +140,7 @@ func ServeWorker(input io.Reader) error {
 		}
 		s.identity, s.boxID, s.revision, s.active, s.monitorWorkload = state.Identity, state.BoxID, state.Revision, state.Active, state.MonitorWorkload
 		if w.WorkloadPID > 0 {
-			s.proc, err = os.FindProcess(w.WorkloadPID)
-			if err != nil {
-				return err
-			}
+			s.proc = &os.Process{Pid: w.WorkloadPID}
 		}
 	case errors.Is(err, os.ErrNotExist):
 		if err = s.Start(); err != nil {
@@ -126,6 +154,11 @@ func ServeWorker(input io.Reader) error {
 	}
 	handler := s.Handler()
 	mux := http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/__worker/ready" {
+			out.Header().Set("X-Cellbox-Worker-ABI", workerABI)
+			out.WriteHeader(http.StatusOK)
+			return
+		}
 		if r.Header.Get(workerBusyHeader) == "1" {
 			r = r.WithContext(context.WithValue(r.Context(), pendingWorkKey{}, true))
 			r.Header.Del(workerBusyHeader)
@@ -162,13 +195,41 @@ func ServeWorker(input io.Reader) error {
 	return (&http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}).Serve(l)
 }
 
+// Account for converting the relative executable to an absolute Linux path,
+// whose bytes can each expand to six bytes when JSON encoded.
+const processJSONLimit = agentconfig.MaxCmdJSONBytes + 6*4096
+
 func (m *guestManager) launch(w http.ResponseWriter, r *http.Request) {
-	var argv []string
-	if r.Method != "POST" || r.URL.Path != "/process" {
+	if r.URL.Path != "/process" {
 		http.NotFound(w, r)
 		return
 	}
-	if !decodeJSON(w, r, &argv) {
+	if r.Method == http.MethodGet {
+		m.processMu.Lock()
+		running := m.workloadPIDLocked() != 0
+		m.processMu.Unlock()
+		writeJSON(w, http.StatusOK, running)
+		return
+	}
+	if r.Method == http.MethodDelete {
+		m.processMu.Lock()
+		defer m.processMu.Unlock()
+		if m.process != nil {
+			if err := stopWorkload(m.process); err != nil {
+				http.Error(w, "could not stop workload", 500)
+				return
+			}
+			m.process, m.processDone, m.command = nil, nil, nil
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.NotFound(w, r)
+		return
+	}
+	var argv []string
+	if !decodeJSONLimit(w, r, &argv, processJSONLimit) {
 		return
 	}
 	m.processMu.Lock()
@@ -181,21 +242,33 @@ func (m *guestManager) launch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "workload still running", 409)
 		return
 	}
+	// Reap any descendants of an exited workload before starting a replacement.
+	if m.process != nil {
+		if err := stopWorkload(m.process); err != nil {
+			http.Error(w, "could not stop workload", 500)
+			return
+		}
+		m.process, m.processDone, m.command = nil, nil, nil
+	}
 	cfg := m.cfg
 	cfg.Command = argv
-	proc, err := startWorkload(m.self, cfg)
+	proc, done, err := startWorkloadWithWait(m.self, cfg)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("start workload: %v", err), 500)
 		return
 	}
-	m.process = proc
-	m.command = argv
+	m.process, m.processDone, m.command = proc, done, argv
 	writeJSON(w, 200, proc.Pid)
 }
 
 func (m *guestManager) workloadPIDLocked() int {
-	if m.process != nil && m.process.Signal(syscall.Signal(0)) == nil {
+	if m.process == nil || m.processDone == nil {
+		return 0
+	}
+	select {
+	case <-m.processDone:
+		return 0
+	default:
 		return m.process.Pid
 	}
-	return 0
 }

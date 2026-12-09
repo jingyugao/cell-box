@@ -118,24 +118,36 @@ func (s *Server) updateWorkload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "workload has not been activated", 409)
 		return
 	}
-	if v2 && len(cfg.Command) == 0 && s.proc == nil && s.revision == revision {
+	if v2 && len(cfg.Command) == 0 && !s.monitorWorkload && s.proc == nil && s.revision == revision {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if s.proc != nil {
-		err := s.proc.Signal(syscall.Signal(0))
-		switch {
-		case err == nil:
-			if s.revision == revision {
-				w.WriteHeader(http.StatusNoContent)
-				return
-			}
-			if err := stopWorkload(s.proc); err != nil {
-				http.Error(w, "could not stop workload", 500)
-				return
-			}
-		case !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, unix.ESRCH):
+	if s.stopManagedWorkload != nil && (s.monitorWorkload || s.proc != nil) {
+		running, err := s.workloadRunning()
+		if err != nil {
 			http.Error(w, "could not inspect workload", 500)
+			return
+		}
+		if running && s.revision == revision {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if err := s.stopManagedWorkload(); err != nil {
+			http.Error(w, "could not stop workload", 500)
+			return
+		}
+	} else if s.proc != nil {
+		err := s.proc.Signal(syscall.Signal(0))
+		if err == nil && s.revision == revision {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, unix.ESRCH) {
+			http.Error(w, "could not inspect workload", 500)
+			return
+		}
+		if err := stopWorkload(s.proc); err != nil {
+			http.Error(w, "could not stop workload", 500)
 			return
 		}
 	}
@@ -158,8 +170,7 @@ func (s *Server) updateWorkload(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// The launcher handles TERM, including its ACP subprocesses. Bound the wait for
-// an unresponsive launcher using its private process group.
+// Wait for the entire process group, including children that outlive its leader.
 func stopWorkload(p *os.Process) error {
 	for _, sig := range []syscall.Signal{unix.SIGTERM, unix.SIGKILL} {
 		if err := unix.Kill(-p.Pid, sig); err != nil && !errors.Is(err, unix.ESRCH) {
@@ -167,8 +178,12 @@ func stopWorkload(p *os.Process) error {
 		}
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
-			if err := p.Signal(syscall.Signal(0)); errors.Is(err, os.ErrProcessDone) || errors.Is(err, unix.ESRCH) {
+			err := unix.Kill(-p.Pid, 0)
+			if errors.Is(err, unix.ESRCH) {
 				return nil
+			}
+			if err != nil {
+				return err
 			}
 			time.Sleep(25 * time.Millisecond)
 		}

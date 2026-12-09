@@ -275,3 +275,18 @@ func TestV1alpha2CommandAndPorts(t *testing.T) {
 		}
 	}
 }
+
+func TestCmdJSONEncodedSizeLimit(t *testing.T) {
+	m := Manifest{APIVersion: Version2, Kind: "AgentConfiguration", Metadata: Metadata{Name: "test"}}
+	m.Spec.Cmd = []string{"app"}
+	for i := 0; i < 21; i++ {
+		m.Spec.Cmd = append(m.Spec.Cmd, strings.Repeat("&", 8192))
+	}
+	if err := m.Validate(); err != nil {
+		t.Fatalf("under limit: %v", err)
+	}
+	m.Spec.Cmd = append(m.Spec.Cmd, strings.Repeat("&", 8192))
+	if err := m.Validate(); err == nil {
+		t.Fatal("accepted JSON-expanded argv over limit")
+	}
+}

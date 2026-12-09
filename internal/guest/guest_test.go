@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jingyugao/cell-box/api/agentconfig"
 	"github.com/jingyugao/cell-box/internal/archivelimits"
 	"github.com/jingyugao/cell-box/internal/guestapi"
 	"golang.org/x/sys/unix"
@@ -1117,5 +1118,217 @@ func TestV2WorkloadExitIsObservable(t *testing.T) {
 	s.Handler().ServeHTTP(w, httptest.NewRequest("GET", "/healthz", nil))
 	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "workload failed") {
 		t.Fatalf("health: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// Exercise a real supervisor control socket and actual worker generations. The
+// handoff state is seeded to isolate process ownership from mount setup.
+func TestManagedWorkloadHandoffAfterExit(t *testing.T) {
+	dir, err := os.MkdirTemp("", "cb-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	bin := filepath.Join(dir, "agent")
+	build := exec.Command("go", "build", "-o", bin, "github.com/jingyugao/cell-box/cmd/cellbox-container-agent")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build agent: %v\n%s", err, out)
+	}
+	cfg := testConfig(t)
+	cfg.Command = []string{"/bin/sleep", "30"}
+	m := &guestManager{cfg: cfg, self: bin, directory: dir, staged: true}
+	l, err := net.Listen("unix", filepath.Join(dir, "control"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctl := &http.Server{Handler: http.HandlerFunc(m.launch)}
+	go ctl.Serve(l)
+	defer ctl.Close()
+	state, _ := json.Marshal(workerState{ABI: workerABI, Active: true, MonitorWorkload: true, Revision: "test"})
+	if err := os.WriteFile(filepath.Join(dir, "state"), state, 0600); err != nil {
+		t.Fatal(err)
+	}
+	argv, _ := json.Marshal(cfg.Command)
+	response := request(http.HandlerFunc(m.launch), "POST", "/process", bytes.NewReader(argv))
+	if response.Code != 200 {
+		t.Fatalf("launch: %d %s", response.Code, response.Body)
+	}
+	m.processMu.Lock()
+	pid, done := m.process.Pid, m.processDone
+	m.processMu.Unlock()
+	defer unix.Kill(-pid, unix.SIGKILL)
+	defer func() {
+		m.mu.Lock()
+		g := m.current
+		m.current = nil
+		m.mu.Unlock()
+		if g != nil {
+			g.retire()
+		}
+	}()
+	if err := m.install(bin, "first"); err != nil {
+		t.Fatal(err)
+	}
+	if got := request(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { m.forward(w, r, false) }), "GET", "/healthz", nil); got.Code != 200 {
+		t.Fatalf("running health: %d %s", got.Code, got.Body)
+	}
+	if err := m.install(bin, "handoff"); err != nil {
+		t.Fatal(err)
+	}
+	m.processMu.Lock()
+	handedPID := m.workloadPIDLocked()
+	m.processMu.Unlock()
+	if handedPID != pid {
+		t.Fatalf("handoff replaced process: %d != %d", handedPID, pid)
+	}
+	if err := unix.Kill(pid, unix.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("supervisor did not wait for workload")
+	}
+	m.mu.Lock()
+	dead := m.current
+	m.mu.Unlock()
+	if err := dead.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	<-dead.done
+	if err := m.install(bin, "recovered"); err != nil {
+		t.Fatalf("recover worker after workload exit: %v", err)
+	}
+	forward := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { m.forward(w, r, false) })
+	if got := request(forward, "GET", "/healthz", nil); got.Code != 503 {
+		t.Fatalf("exited health: %d %s", got.Code, got.Body)
+	}
+	if got := request(forward, "POST", "/v1/activate", nil); got.Code != 409 {
+		t.Fatalf("exited activation: %d %s", got.Code, got.Body)
+	}
+	// Even a handed-off PID belonging to a live unrelated process must not
+	// override the supervisor's recorded exit result.
+	socket := filepath.Join(dir, "forged")
+	input, _ := json.Marshal(workerStart{Config: cfg, Staged: true, Directory: dir, Socket: socket, WorkloadPID: os.Getpid()})
+	candidate := exec.Command(bin, "__worker")
+	candidate.Stdin = bytes.NewReader(input)
+	if err := candidate.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = candidate.Process.Kill(); _ = candidate.Wait() }()
+	client := &http.Client{Transport: unixTransport(socket), Timeout: time.Second}
+	defer client.CloseIdleConnections()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		res, err := client.Get("http://worker/healthz")
+		if err == nil {
+			res.Body.Close()
+			if res.StatusCode != 503 {
+				t.Fatalf("unrelated live PID reported healthy: %d", res.StatusCode)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("worker did not start: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	m.processMu.Lock()
+	running := m.workloadPIDLocked()
+	m.processMu.Unlock()
+	if running != 0 {
+		t.Fatalf("exited process reported running: %d", running)
+	}
+}
+
+func TestStopWorkloadKillsGroupAfterLeaderExits(t *testing.T) {
+	// Adopt and reap the orphan so a zombie is not mistaken for a live group.
+	if err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0)
+	pidFile := filepath.Join(t.TempDir(), "child")
+	cmd := exec.Command("/bin/sh", "-c", `trap 'exit 0' TERM; /bin/sh -c 'trap "" TERM; echo $$ > "$1"; exec /bin/sleep 60' child "$1" & wait`, "parent", pidFile)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
+	leaderDone := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(leaderDone) }()
+	var childPID int
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		b, err := os.ReadFile(pidFile)
+		if err == nil {
+			childPID, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+			if childPID > 0 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if childPID == 0 {
+		t.Fatal("child did not start")
+	}
+	childDone := make(chan struct{})
+	go func() {
+		defer close(childDone)
+		<-leaderDone
+		for i := 0; i < 800; i++ {
+			pid, _ := unix.Wait4(childPID, nil, unix.WNOHANG, nil)
+			if pid == childPID {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	manager := &guestManager{process: cmd.Process, processDone: leaderDone}
+	started := time.Now()
+	res := request(http.HandlerFunc(manager.launch), "DELETE", "/process", nil)
+	if res.Code != http.StatusNoContent {
+		t.Fatalf("supervisor stop: %d %s", res.Code, res.Body)
+	}
+	if time.Since(started) < 3*time.Second {
+		t.Fatal("returned before the TERM grace period and KILL")
+	}
+	select {
+	case <-childDone:
+	case <-time.After(time.Second):
+		t.Fatal("child not reaped")
+	}
+	if err := unix.Kill(-cmd.Process.Pid, 0); !errors.Is(err, unix.ESRCH) {
+		t.Fatalf("group still exists: %v", err)
+	}
+}
+
+func TestSupervisorAcceptsManifestSizedExpandedArgv(t *testing.T) {
+	m := agentconfig.Manifest{APIVersion: agentconfig.Version2, Kind: "AgentConfiguration", Metadata: agentconfig.Metadata{Name: "test"}}
+	m.Spec.Cmd = []string{"app"}
+	for i := 0; i < 21; i++ {
+		m.Spec.Cmd = append(m.Spec.Cmd, strings.Repeat("&", 8192))
+	}
+	m.Spec.Cmd = append(m.Spec.Cmd, "")
+	encoded, _ := json.Marshal(m.Spec.Cmd)
+	m.Spec.Cmd[len(m.Spec.Cmd)-1] = strings.Repeat("&", (agentconfig.MaxCmdJSONBytes-len(encoded))/6)
+	if err := m.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	m.Spec.Cmd[0] = "/" + strings.Repeat("&", 100) + "/app"
+	body, _ := json.Marshal(m.Spec.Cmd)
+	if len(body) <= agentconfig.MaxCmdJSONBytes {
+		t.Fatalf("fixture did not expand past manifest limit: %d", len(body))
+	}
+	manager := &guestManager{self: "/nonexistent"}
+	res := request(http.HandlerFunc(manager.launch), "POST", "/process", bytes.NewReader(body))
+	if res.Code != 500 || !strings.Contains(res.Body.String(), "start workload") {
+		t.Fatalf("valid expanded request rejected: %d %s", res.Code, res.Body)
+	}
+	oversized := bytes.NewBufferString("[\"")
+	oversized.Write(bytes.Repeat([]byte("x"), processJSONLimit))
+	oversized.WriteString("\"]")
+	res = request(http.HandlerFunc(manager.launch), "POST", "/process", oversized)
+	if res.Code != 400 {
+		t.Fatalf("oversized request accepted: %d", res.Code)
 	}
 }
