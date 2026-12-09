@@ -52,7 +52,7 @@ func run(args []string) error {
 	flags.StringVar(&runtime.Socket, "cri-socket", "/run/containerd/containerd.sock", "node CRI Unix socket")
 	flags.StringVar(&runtime.RuntimeClass, "runtime-class", api.RuntimeClass, "Kubernetes RuntimeClass used for execution Pods")
 	flags.StringVar(&runtime.RuntimeHandler, "runtime-handler", "", "CRI runtime handler; defaults to --runtime-class")
-	flags.StringVar(&runtime.NodeBase, "node-base", node.DefaultBase, "node-local Cellbox runtime data directory")
+	flags.StringVar(&runtime.NodeBase, "node-base", node.DefaultBase, "canonical absolute host directory for node-local Cellbox runtime data")
 	flags.StringVar(&runtime.Runsc, "runsc", node.DefaultRunsc, "runsc binary used by the node runtime")
 	flags.StringVar(&runtime.RunscRoot, "runsc-root", node.DefaultRoot, "runsc state root used by the CRI handler")
 	flags.StringVar(&runtime.Shim, "shim", node.DefaultShim, "containerd runsc shim executable path")
@@ -85,7 +85,7 @@ func run(args []string) error {
 	if err != nil {
 		return fmt.Errorf("cannot open Cellbox configuration: %w", err)
 	}
-	config, loadErr := service.LoadConfig(file)
+	config, loadErr := service.LoadConfig(file, runtime.nodeBase())
 	closeErr := file.Close()
 	if loadErr != nil {
 		return fmt.Errorf("invalid Cellbox configuration: %w", loadErr)

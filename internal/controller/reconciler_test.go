@@ -7,15 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	api "github.com/jingyugao/cell-box/api/v1alpha1"
-	"github.com/jingyugao/cell-box/internal/pathguard"
 	lifecycle "github.com/jingyugao/cell-box/internal/runtime"
 	"github.com/jingyugao/cell-box/internal/warmtemplates"
 	core "k8s.io/api/core/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"os"
-	"path/filepath"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -24,12 +21,6 @@ import (
 	"testing"
 	"time"
 )
-
-// Unit fixtures do not run in the Kubernetes host PID namespace.
-// The host-root check itself is covered by pathguard tests.
-func init() {
-	checkHostSelectorPaths = func(a, b, _ string) error { return pathguard.Disjoint(a, b) }
-}
 
 func TestMountedGuestBootstrapAffectsPodAndWarmPool(t *testing.T) {
 	_, _, w := fixture(t)
@@ -59,6 +50,7 @@ func TestWorkloadSelectorMountAndDebugIsolation(t *testing.T) {
 	_, _, w := fixture(t)
 	oldHash := fingerprint(w)
 	w.Spec.SharedReadOnlyHostPath = "/srv/shared"
+	w.Spec.DebugReadWriteHostPath = "/srv/shared/runtime/debug-homes"
 	w.Spec.WorkloadHotSwitch = true
 	w.Status.SpecHash = ""
 	if fingerprint(w) == oldHash {
@@ -69,7 +61,7 @@ func TestWorkloadSelectorMountAndDebugIsolation(t *testing.T) {
 	}
 	volumes := hostVolumes(w, "/srv/node")
 	mounts := hostMounts(w)
-	var source, target bool
+	var source, target, debugHome bool
 	for _, v := range volumes {
 		if v.Name == "workload-selectors" {
 			source = v.HostPath != nil && v.HostPath.Path == "/srv/node/workload-selectors" && *v.HostPath.Type == core.HostPathDirectory
@@ -79,9 +71,12 @@ func TestWorkloadSelectorMountAndDebugIsolation(t *testing.T) {
 		if m.Name == "workload-selectors" {
 			target = m.MountPath == api.WorkloadSelectorMountPath && m.ReadOnly && m.SubPath == ""
 		}
+		if m.Name == "debug-host" {
+			debugHome = m.MountPath == api.DebugHomeMountPath && !m.ReadOnly
+		}
 	}
-	if !source || !target {
-		t.Fatalf("selector mounts: %+v %+v", volumes, mounts)
+	if !source || !target || !debugHome {
+		t.Fatalf("selector and debug HOME mounts: %+v %+v", volumes, mounts)
 	}
 	pod := &core.Pod{Spec: core.PodSpec{Volumes: volumes, Containers: []core.Container{{VolumeMounts: mounts}}}}
 	if !admittedDebugMount(w, pod, "/srv/node") {
@@ -108,21 +103,11 @@ func TestWorkloadSelectorMountAndDebugIsolation(t *testing.T) {
 			t.Fatalf("accepted writable debug path %s", debug)
 		}
 	}
-	w.Spec.DebugReadWriteHostPath = "/srv/shared/runtime/debug-homes"
-	if err := validate(w, "/srv/node"); err != nil {
-		t.Fatal(err)
-	}
-	base := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(base, "workload-selectors"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	alias := filepath.Join(t.TempDir(), "alias")
-	if err := os.Symlink(filepath.Join(base, "workload-selectors"), alias); err != nil {
-		t.Fatal(err)
-	}
-	w.Spec.DebugReadWriteHostPath = filepath.Join(alias, "future")
-	if err := validate(w, base); err == nil {
-		t.Fatal("accepted selector symlink alias")
+	for _, debug := range []string{"srv/shared/runtime/debug-homes", "/srv/shared/runtime/../debug-homes"} {
+		w.Spec.DebugReadWriteHostPath = debug
+		if err := validate(w, "/srv/node"); err == nil || !strings.Contains(err.Error(), "clean absolute") {
+			t.Fatalf("noncanonical debug path %q: %v", debug, err)
+		}
 	}
 }
 

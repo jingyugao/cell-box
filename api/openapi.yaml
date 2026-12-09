@@ -452,7 +452,11 @@ components:
           type: boolean
         workloadHotSwitch:
           type: boolean
-          description: Profile explicitly admits the workload control protocol; Guest ready and process rollback are not yet available. Writable debug host mounts cannot be combined with this capability.
+          description: >-
+            Profile explicitly admits the workload control protocol. Guest readiness and process rollback are pending.
+            When a writable debug host path is configured, it and the selector directory under Kubernetes nodeBase
+            or local-runsc dataDir must be canonical, disjoint absolute host paths. Cellbox checks equality and
+            parent-child overlap lexically. Operators must use the real host paths and avoid symlink and bind-mount aliases.
         sharedDirectory:
           type: boolean
           description: A profile-owned shared directory is mounted read-only at /var/lib/cellbox/shared.

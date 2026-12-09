@@ -8,6 +8,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"path"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"strings"
@@ -245,8 +246,6 @@ func admittedDebugMount(w *api.ResumablePod, p *core.Pod, nodeBases ...string) b
 	return reflect.DeepEqual(p.Spec.Volumes, wantVolumes) && reflect.DeepEqual(p.Spec.Containers[0].VolumeMounts, wantMounts)
 }
 
-var checkHostSelectorPaths = pathguard.HostDisjoint
-
 func validate(w *api.ResumablePod, nodeBases ...string) error {
 	if _, err := boxprovider.NormalizeWaitPorts(w.Spec.WaitPorts); err != nil {
 		return err
@@ -254,11 +253,6 @@ func validate(w *api.ResumablePod, nodeBases ...string) error {
 	nodeBase := homevolume.DefaultBase
 	if len(nodeBases) != 0 && nodeBases[0] != "" {
 		nodeBase = nodeBases[0]
-	}
-	if w.Spec.WorkloadHotSwitch && w.Spec.DebugReadWriteHostPath != "" {
-		if err := checkHostSelectorPaths(w.Spec.DebugReadWriteHostPath, path.Join(nodeBase, "workload-selectors"), nodeBase); err != nil {
-			return fmt.Errorf("writable debug host path conflicts with workload selector: %w", err)
-		}
 	}
 	c := w.Spec.Container
 	if w.Spec.PersistentHome {
@@ -324,9 +318,15 @@ func validate(w *api.ResumablePod, nodeBases ...string) error {
 		(!path.IsAbs(host) || path.Clean(host) != host || host == "/" || len(host) > 4096 || strings.ContainsAny(host, "\x00\r\n")) {
 		return fmt.Errorf("debugReadOnlyHostPath must be a clean absolute directory path other than /")
 	}
-	if host := w.Spec.DebugReadWriteHostPath; host != "" &&
-		(w.Spec.DebugReadOnlyHostPath != "" || !path.IsAbs(host) || path.Clean(host) != host || host == "/" || len(host) > 4096 || strings.ContainsAny(host, "\x00\r\n")) {
-		return fmt.Errorf("debugReadWriteHostPath must be a clean absolute directory path other than /")
+	if host := w.Spec.DebugReadWriteHostPath; host != "" {
+		if w.Spec.DebugReadOnlyHostPath != "" || !path.IsAbs(host) || path.Clean(host) != host || host == "/" || len(host) > 4096 || strings.ContainsAny(host, "\x00\r\n") {
+			return fmt.Errorf("debugReadWriteHostPath must be a clean absolute directory path other than /")
+		}
+		if w.Spec.WorkloadHotSwitch {
+			if err := pathguard.Disjoint(host, filepath.Join(nodeBase, "workload-selectors")); err != nil {
+				return fmt.Errorf("writable debug host path conflicts with workload selector: %w", err)
+			}
+		}
 	}
 	if c.ImagePullPolicy != core.PullNever && (c.ImagePullPolicy != core.PullIfNotPresent || !pullableImage.MatchString(c.Image)) {
 		return fmt.Errorf("imagePullPolicy must be Never or IfNotPresent with an immutable repository@sha256:<digest> image")

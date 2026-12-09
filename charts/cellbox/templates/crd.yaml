@@ -111,6 +111,10 @@ spec:
                     - rule: self == oldSelf
                       message: debugReadOnlyHostPath is immutable
                 debugReadWriteHostPath:
+                  description: >-
+                    Canonical absolute host path for writable debug HOME. With workloadHotSwitch, it must be
+                    disjoint from the node base's workload-selectors directory. Use the actual host path and
+                    avoid symlink and bind-mount aliases.
                   type: string
                   minLength: 2
                   maxLength: 4096

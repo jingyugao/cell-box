@@ -105,6 +105,7 @@ api:
       - id: hot
         workloadHotSwitch: true
         sharedReadOnlyHostPath: /srv/example/shared
+        debugReadWriteHostPath: /srv/example/shared/runtime/debug-homes
         harnessHostPath: /srv/example/releases
 YAML
 helm template cellbox "$root/charts/cellbox" --namespace cellbox "${common[@]}" -f "$tmp/workload-profile.yaml" > "$tmp/workload.yaml"

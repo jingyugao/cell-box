@@ -102,7 +102,7 @@ func TestProfileResourceLimitsAreOptIn(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				config, err := LoadConfig(bytes.NewReader(data))
+				config, err := LoadConfig(bytes.NewReader(data), "")
 				if err != nil {
 					t.Fatal(err)
 				}

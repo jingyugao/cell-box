@@ -87,11 +87,14 @@ A profile is the runtime recipe a revision is built and run with. IDs are unique
 | `memoryMiB` | Memory limit in MiB. Omitted or `0` means unlimited |
 | `guest` | Guest agent configuration, see below |
 | `sharedReadOnlyHostPath` | Host directory mounted read-only into Boxes (`resumable-k8s-pod`, `local-runsc`); an absolute clean path |
-| `debugReadOnlyHostPath`, `debugReadWriteHostPath` | Host directories for debug access; the read-write one cannot be combined with the read-only one |
+| `debugReadOnlyHostPath`, `debugReadWriteHostPath` | Canonical absolute host directories for debug access. Configure at most one |
+| `workloadHotSwitch` | Enables the workload control protocol and mounts the selector directory read-only in the Guest |
 | `trustedToolImages` | Exact prepared images allowed to run the profile's protected `guest.tools` (`repository@sha256:` references) |
 | `mountedToolRuntimeImages` | Images whose protected runner may read a mounted tool-runtime descriptor |
 | `debugHomeImages` | Images whose runner may authorize access to single files in the mounted HOME |
 | `autoTrustImportedImages` | Let client-imported images inherit the profile's protected tools and managed HOME without per-digest approval; for private installations only |
+
+With `workloadHotSwitch`, the selector directory is `<nodeBase>/workload-selectors` on Kubernetes and `<dataDir>/workload-selectors` on local-runsc. Local-runsc resolves a relative `dataDir` against the server working directory. Use the real, canonical absolute host paths for the selector and `debugReadWriteHostPath`, and avoid symlink and bind-mount aliases. Cellbox rejects equal paths and either direction of parent-child overlap with a lexical check. A CoCell debug HOME under `<sharedReadOnlyHostPath>/runtime/debug-homes` can be mounted read-write when it is disjoint from the selector directory.
 
 New Boxes on `resumable-k8s-pod` and `local-runsc` profiles always get a persistent HOME volume; this is derived, not a setting.
 

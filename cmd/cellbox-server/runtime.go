@@ -260,9 +260,6 @@ func serveUnified(parent context.Context, config service.Config, dockerBinary st
 		}
 	}
 	var err error
-	if options.Node != "" {
-		config.NodeBase = options.nodeBase()
-	}
 	app, err = service.NewContext(ctx, config, providers)
 	if err != nil {
 		return fmt.Errorf("cannot start Cellbox service: %w", err)

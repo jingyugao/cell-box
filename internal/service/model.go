@@ -33,8 +33,11 @@ type Profile struct {
 	// HarnessRepository is the operator-controlled source for Harness images.
 	HarnessRepository string `json:"harnessRepository,omitempty"`
 	// WorkloadHotSwitch explicitly admits the control-plane workload protocol.
-	WorkloadHotSwitch      bool   `json:"workloadHotSwitch,omitempty"`
-	DebugReadOnlyHostPath  string `json:"debugReadOnlyHostPath,omitempty"`
+	WorkloadHotSwitch     bool   `json:"workloadHotSwitch,omitempty"`
+	DebugReadOnlyHostPath string `json:"debugReadOnlyHostPath,omitempty"`
+	// With WorkloadHotSwitch, use the canonical absolute host path, disjoint
+	// from workload-selectors under nodeBase or local-runsc dataDir.
+	// Operators must avoid symlink and bind-mount aliases.
 	DebugReadWriteHostPath string `json:"debugReadWriteHostPath,omitempty"`
 	// PersistentHome records the immutable storage layout, not an operator
 	// switch. Config validation enables it for new resumable and local-runsc
