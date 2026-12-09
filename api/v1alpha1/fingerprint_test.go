@@ -68,3 +68,27 @@ func TestWarmFingerprintIgnoresOnlyTheInstanceMarker(t *testing.T) {
 		t.Fatal("the selected HOME volume must not split the warm pool")
 	}
 }
+
+func TestWarmFingerprintSharesStagedAndDirectGuestRuntimes(t *testing.T) {
+	direct := guestPod(guestArgs(t, "", nil))
+	staged := guestPod(append(guestArgs(t, "guest-staged", nil), "--staged"))
+	if WarmSpecFingerprint(staged) != WarmSpecFingerprint(direct) {
+		t.Error("staged and direct Guests should share a warm fingerprint")
+	}
+	if SpecFingerprint(staged) == SpecFingerprint(direct) {
+		t.Error("the checkpoint fingerprint must retain the original arguments")
+	}
+	for name, change := range map[string]func(*Spec){
+		"image digest": func(s *Spec) { s.Container.Image = "image@sha256:2" },
+		"fixed mount":  func(s *Spec) { s.SharedReadOnlyHostPath = "/opt/shared" },
+		"Guest binary": func(s *Spec) { s.GuestBinaryHostPath = "/opt/other-agent" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			other := direct.DeepCopy()
+			change(&other.Spec)
+			if WarmSpecFingerprint(other) == WarmSpecFingerprint(direct) {
+				t.Error("different runtime specifications share a warm fingerprint")
+			}
+		})
+	}
+}

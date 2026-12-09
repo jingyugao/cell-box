@@ -15,9 +15,9 @@ func TestWarmTicketCarriesTheClaimingBoxsCommandLine(t *testing.T) {
 	p := &core.Pod{ObjectMeta: meta.ObjectMeta{UID: "pod-uid", Name: "warm-pod", Namespace: "cellbox"}}
 	w := &api.ResumablePod{ObjectMeta: meta.ObjectMeta{UID: "box-uid"}}
 	w.Spec.Container.Command = []string{"/opt/cellbox/bin/cellbox-container-agent"}
-	w.Spec.Container.Args = []string{"serve", "--config-base64", "blob"}
+	w.Spec.Container.Args = []string{"serve", "--config-base64", "blob", "--staged"}
 	got := warmTicket(w, p, nil).GuestArgv
-	want := []string{"/opt/cellbox/bin/cellbox-container-agent", "serve", "--config-base64", "blob"}
+	want := []string{"/opt/cellbox/bin/cellbox-container-agent", "serve", "--config-base64", "blob", "--staged"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("GuestArgv = %v, want %v", got, want)
 	}

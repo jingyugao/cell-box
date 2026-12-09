@@ -15,10 +15,11 @@ import (
 	"github.com/jingyugao/cell-box/internal/homevolume"
 	"github.com/jingyugao/cell-box/internal/runtimecontrol"
 	"github.com/jingyugao/cell-box/internal/warmtemplates"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	core "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -26,6 +27,7 @@ import (
 
 const warmLabel = "cellbox.jingyugao.github.io/warm-pool"
 const warmSpec = "cellbox.jingyugao.github.io/warm-spec"
+const warmLeaseMinRemaining = 5 * time.Second
 
 type warmRuntime interface {
 	RegisterWarm(context.Context, *core.Pod, string) error
@@ -47,9 +49,11 @@ type WarmPool struct {
 	cachedPods         []core.Pod
 	failureMu          sync.Mutex
 	failures           map[string]warmFailure
-	demandMu           sync.Mutex
-	retained           map[string]retainedDemand
-	lastDemand         map[string]warmDemand
+	// The reconcile loop owns retention and log throttling.
+	retained      map[string]retainedDemand
+	lastDemandLog time.Time
+	demandMu      sync.Mutex
+	lastDemand    map[string]warmDemand
 }
 
 type warmFailure struct {
@@ -122,7 +126,12 @@ func (p *WarmPool) pods(ctx context.Context, options ...client.ListOption) ([]co
 			out = append(out, pod)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreationTimestamp.Before(&out[j].CreationTimestamp) })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreationTimestamp.Equal(&out[j].CreationTimestamp) {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].CreationTimestamp.Before(&out[j].CreationTimestamp)
+	})
 	return out, nil
 }
 
@@ -170,58 +179,33 @@ func (p *WarmPool) removeIdle(ctx context.Context, pod *core.Pod) error {
 	return p.remove(ctx, pod)
 }
 
-// allocateWarmSlots uses max-min fair allocation: equally sized demands receive
-// equal capacity, and a template below its fair share releases the remainder to
-// the others. Identical Specs have already been folded into one demand.
-func allocateWarmSlots(demands map[string]int, budget int) map[string]int {
+// Give each group a chance at its first slot before allocating a second. When
+// budget runs out within a round, the most recently suspended groups win.
+func allocateWarmSlots(demands map[string]*warmDemand, budget int) (map[string]int, []string) {
 	targets := make(map[string]int, len(demands))
 	keys := make([]string, 0, len(demands))
-	for key, demand := range demands {
-		if demand > 0 {
-			keys = append(keys, key)
+	for key := range demands {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		a, b := demands[keys[i]].lastActiveAt, demands[keys[j]].lastActiveAt
+		if a.Equal(b) {
+			return keys[i] < keys[j]
+		}
+		return a.After(b)
+	})
+	for round := 0; round < warmMaxSlotsPerProfile; round++ {
+		for _, key := range keys {
+			if budget <= 0 {
+				return targets, keys
+			}
+			if round < demands[key].slots {
+				targets[key]++
+				budget--
+			}
 		}
 	}
-	sort.Strings(keys)
-	remaining := budget
-	for remaining > 0 {
-		active := 0
-		for _, key := range keys {
-			if targets[key] < demands[key] {
-				active++
-			}
-		}
-		if active == 0 {
-			break
-		}
-		share := remaining / active
-		if share == 0 {
-			share = 1
-		}
-		progress := 0
-		for _, key := range keys {
-			room := demands[key] - targets[key]
-			if room <= 0 {
-				continue
-			}
-			give := share
-			if give > room {
-				give = room
-			}
-			if give > remaining {
-				give = remaining
-			}
-			targets[key] += give
-			remaining -= give
-			progress += give
-			if remaining == 0 {
-				break
-			}
-		}
-		if progress == 0 {
-			break
-		}
-	}
-	return targets
+	return targets, keys
 }
 
 func (p *WarmPool) reconcile(ctx context.Context) error {
@@ -274,32 +258,29 @@ func (p *WarmPool) reconcilePools(ctx context.Context) (resultErr error) {
 	if err = r.List(ctx, &workloads, client.InNamespace(p.Namespace)); err != nil {
 		return err
 	}
-	templates := map[string]*api.ResumablePod{}
-	demands := map[string]int{}
+	now := time.Now()
 	restoring := false
 	for i := range workloads.Items {
 		w := &workloads.Items[i]
-		if w.Spec.NodeName == r.NodeName && w.Status.Phase == "Restoring" && time.Since(w.Status.Since.Time) < 2*time.Second {
+		if w.Spec.NodeName == r.NodeName && w.Status.Phase == "Restoring" && now.Sub(w.Status.Since.Time) < 2*time.Second {
 			restoring = true
 		}
 	}
 	// Slots follow the checkpoints on this node, not the per-revision warmSlots.
-	for hash, d := range p.retainDemand(checkpointedProfiles(workloads.Items, r.NodeName), time.Now()) {
-		w := d.template.DeepCopy()
-		w.Status.SpecHash = hash
-		templates[hash] = w
-		demands[hash] = d.slots
-	}
-	targets := allocateWarmSlots(demands, p.Size)
-	keys := []string{}
-	for k := range targets {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
+	live, excluded := checkpointedProfiles(workloads.Items, r.NodeName, now)
+	demands := p.retainDemand(live, excluded, now)
+	targets, keys := allocateWarmSlots(demands, p.Size)
+	p.recordDemand(demands, targets)
+	p.logDemand(ctx, now, keys, excluded)
 
 	counts := map[string]int{}
 	total, available := 0, 0
 	var aging []*core.Pod
+	type candidate struct {
+		pod   *core.Pod
+		ready bool
+	}
+	var candidates []candidate
 	for i := range pods {
 		pod := &pods[i]
 		if claimed, err := p.locallyClaimed(ctx, pod); err != nil {
@@ -327,11 +308,36 @@ func (p *WarmPool) reconcilePools(ctx context.Context) (resultErr error) {
 		}
 		hash := pod.Annotations[warmSpec]
 		phase, deadline, stateErr := backend.WarmState(ctx, pod)
-		expired := (!deadline.IsZero() && time.Until(deadline) < 5*time.Second) || (deadline.IsZero() && !pod.CreationTimestamp.IsZero() && time.Since(pod.CreationTimestamp.Time) > 90*time.Second)
+		expired := (!deadline.IsZero() && time.Until(deadline) < warmLeaseMinRemaining) || (deadline.IsZero() && !pod.CreationTimestamp.IsZero() && time.Since(pod.CreationTimestamp.Time) > 90*time.Second)
 		if pod.DeletionTimestamp != nil || targets[hash] == 0 || expired || phase == "expired" || phase == "retired" || pod.Status.Phase == core.PodFailed || pod.Status.Phase == core.PodSucceeded {
 			if pod.Status.Phase == core.PodFailed || pod.Status.Phase == core.PodSucceeded {
 				p.recordFailure(string(pod.UID), hash)
 			}
+			if err = p.removeIdle(ctx, pod); err != nil {
+				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("retire warm Pod %s: %w", pod.Name, err))
+				total++
+			}
+			continue
+		}
+		gated := len(pod.Spec.SchedulingGates) > 0
+		if !gated && stateErr != nil {
+			return stateErr
+		}
+		if !gated && phase == "waiting" && time.Until(deadline) < 15*time.Second {
+			aging = append(aging, pod)
+			available++
+			total++
+			continue
+		}
+		candidates = append(candidates, candidate{pod: pod, ready: !gated && phase == "waiting"})
+	}
+	// Keep ready leases ahead of slots still coming up. Within each state,
+	// preserve the original creation order and name tie-breaker.
+	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].ready && !candidates[j].ready })
+	for _, candidate := range candidates {
+		pod := candidate.pod
+		hash := pod.Annotations[warmSpec]
+		if counts[hash] >= targets[hash] {
 			if err = p.removeIdle(ctx, pod); err != nil {
 				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("retire warm Pod %s: %w", pod.Name, err))
 				total++
@@ -350,28 +356,8 @@ func (p *WarmPool) reconcilePools(ctx context.Context) (resultErr error) {
 			if err = r.Patch(ctx, pod, client.MergeFrom(old)); err != nil {
 				return err
 			}
-		} else if stateErr != nil {
-			return stateErr
 		}
-		if phase == "waiting" && time.Until(deadline) < 15*time.Second {
-			aging = append(aging, pod)
-			if phase == "waiting" {
-				available++
-			}
-			total++
-			continue
-		}
-		if counts[hash] >= targets[hash] {
-			// Drop excess idle capacity before filling other templates' fair
-			// shares. Keep the oldest compatible slots because pods are sorted by
-			// creation time.
-			if err = p.removeIdle(ctx, pod); err != nil {
-				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("retire warm Pod %s: %w", pod.Name, err))
-				total++
-			}
-			continue
-		}
-		if phase == "waiting" {
+		if candidate.ready {
 			available++
 		}
 		counts[hash]++
@@ -391,23 +377,39 @@ func (p *WarmPool) reconcilePools(ctx context.Context) (resultErr error) {
 		}
 		return nil
 	}
-	for _, hash := range keys {
-		if counts[hash] >= targets[hash] {
-			continue
+	// Give requested restores priority over speculative runtime creation.
+	if restoring {
+		return nil
+	}
+	for round := 0; round < warmMaxSlotsPerProfile; round++ {
+		for _, hash := range keys {
+			if counts[hash] != round || targets[hash] <= round {
+				continue
+			}
+			pod := warmExecutionPod(demands[hash].template, "", r.runtimeClass(), r.nodeBase())
+			pod.GenerateName = "cb-warm-"
+			pod.Labels = map[string]string{warmLabel: "true", api.ServingLabel: "false"}
+			pod.Annotations = map[string]string{warmSpec: hash}
+			return r.Create(ctx, pod)
 		}
-		// Give requested restores priority over speculative runtime creation.
-		// Lease retirement still runs above, and replenishment resumes on the
-		// next pool pass as soon as active restores finish.
-		if restoring {
-			return nil
-		}
-		pod := warmExecutionPod(templates[hash], "", r.runtimeClass(), r.nodeBase())
-		pod.GenerateName = "cb-warm-"
-		pod.Labels = map[string]string{warmLabel: "true", api.ServingLabel: "false"}
-		pod.Annotations = map[string]string{warmSpec: hash}
-		return r.Create(ctx, pod)
 	}
 	return nil
+}
+
+func (p *WarmPool) logDemand(ctx context.Context, now time.Time, keys []string, excluded warmExclusions) {
+	if now.Sub(p.lastDemandLog) < time.Minute {
+		return
+	}
+	p.lastDemandLog = now
+	logger := ctrl.LoggerFrom(ctx).WithValues("namespace", p.Namespace, "node", p.Reconciler.NodeName)
+	logger.Info("warm checkpoint eligibility", "excludedBoxes", excluded.expired+excluded.missingSince,
+		"excludedFingerprints", len(excluded.fingerprints), "expiredBoxes", excluded.expired, "missingSinceBoxes", excluded.missingSince)
+	demands := p.demandSnapshot()
+	for _, hash := range keys {
+		d := demands[hash]
+		logger.Info("warm pool allocation", "fingerprint", hash, "checkpoints", d.checkpoints,
+			"requestedSlots", d.slots, "allocatedSlots", d.allocated, "unallocatedSlots", d.slots-d.allocated, "lastActiveAt", d.lastActiveAt.UTC())
+	}
 }
 
 func (p *WarmPool) publishSnapshot(ctx context.Context, configured []warmtemplates.Template, desiredHash string) error {
@@ -420,10 +422,10 @@ func (p *WarmPool) publishSnapshot(ctx context.Context, configured []warmtemplat
 		observation boxprovider.WarmPoolObservation
 	}
 	groups := map[string]*pool{}
-	demands := map[string]int{}
 	for hash, d := range p.demandSnapshot() {
-		groups[hash] = &pool{observation: boxprovider.WarmPoolObservation{PoolID: poolID(p.Namespace, r.NodeName, hash), DesiredHash: desiredHash, RequestedSlots: d.slots}}
-		demands[hash] = d.slots
+		groups[hash] = &pool{observation: boxprovider.WarmPoolObservation{
+			PoolID: poolID(p.Namespace, r.NodeName, hash), DesiredHash: desiredHash, RequestedSlots: d.slots, AllocatedSlots: d.allocated,
+		}}
 	}
 	// Configured revisions no longer create demand; they only name the pool a
 	// revision's compatible checkpoints are served from.
@@ -431,14 +433,11 @@ func (p *WarmPool) publishSnapshot(ctx context.Context, configured []warmtemplat
 		if template.Spec.NodeName != r.NodeName {
 			continue
 		}
-		w := &api.ResumablePod{ObjectMeta: meta.ObjectMeta{Name: template.ID, Namespace: p.Namespace, UID: types.UID("00000000-0000-4000-8000-000000000001")}, Spec: template.Spec}
-		if entry := groups[fingerprint(w)]; entry != nil {
+		if entry := groups[warmFingerprint(&api.ResumablePod{Spec: template.Spec})]; entry != nil {
 			entry.observation.TemplateIDs = append(entry.observation.TemplateIDs, template.ID)
 		}
 	}
-	allocated := allocateWarmSlots(demands, p.Size)
-	for hash, entry := range groups {
-		entry.observation.AllocatedSlots = allocated[hash]
+	for _, entry := range groups {
 		sort.Strings(entry.observation.TemplateIDs)
 	}
 	pods, err := p.pods(ctx)
@@ -479,11 +478,11 @@ func (p *WarmPool) publishSnapshot(ctx context.Context, configured []warmtemplat
 			entry.observation.PreparingSlots++
 			continue
 		}
-		phase, _, stateErr := backend.WarmState(ctx, pod)
+		phase, deadline, stateErr := backend.WarmState(ctx, pod)
 		if stateErr != nil {
 			return stateErr
 		}
-		if phase == "waiting" {
+		if phase == "waiting" && time.Until(deadline) >= warmLeaseMinRemaining {
 			entry.observation.ReadySlots++
 		} else {
 			entry.observation.PreparingSlots++
@@ -523,29 +522,61 @@ func poolID(namespace, node, fingerprint string) string {
 }
 
 func (p *WarmPool) acquire(ctx context.Context, w *api.ResumablePod) (result *core.Pod, retErr error) {
-	if p.Size == 0 {
-		return nil, nil
-	}
 	started := time.Now()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	locked := time.Now()
-	var listed time.Time
+	warmHash := warmFingerprint(w)
+	plan := p.demandSnapshot()
+	demand := plan[warmHash]
+	var locked, listed time.Time
 	var stateTime, patchTime time.Duration
+	var reason string
+	var mismatched, preparing, unavailable int
 	defer func() {
-		listTime := int64(0)
+		var lockTime, listTime int64
+		if !locked.IsZero() {
+			lockTime = locked.Sub(started).Milliseconds()
+		}
 		if !listed.IsZero() {
 			listTime = listed.Sub(locked).Milliseconds()
 		}
-		ctrl.LoggerFrom(ctx).Info("warm acquisition timing", "lockMs", locked.Sub(started).Milliseconds(), "listMs", listTime, "leaseMs", stateTime.Milliseconds(), "patchMs", patchTime.Milliseconds())
+		outcome, podUID := "miss", ""
+		if result != nil {
+			outcome, podUID = "hit", string(result.UID)
+		} else if retErr != nil {
+			outcome = "error"
+		}
+		span := trace.SpanFromContext(ctx)
+		span.SetAttributes(attribute.String("warm.outcome", outcome), attribute.String("warm.reason", reason),
+			attribute.String("warm.fingerprint", warmHash), attribute.String("pod.uid", podUID),
+			attribute.String("transition.id", w.Spec.TransitionID))
+		traceID := ""
+		if span.SpanContext().HasTraceID() {
+			traceID = span.SpanContext().TraceID().String()
+		}
+		ctrl.LoggerFrom(ctx).Info("warm acquisition timing", "outcome", outcome, "reason", reason,
+			"fingerprint", warmHash, "boxUID", w.UID, "podUID", podUID, "transitionID", w.Spec.TransitionID, "traceID", traceID,
+			"requestedSlots", demand.slots, "allocatedSlots", demand.allocated, "preparingCandidates", preparing,
+			"unavailableLeases", unavailable, "incompatibleCandidates", mismatched,
+			"lockMs", lockTime, "listMs", listTime, "leaseMs", stateTime.Milliseconds(), "patchMs", patchTime.Milliseconds())
 	}()
 	r := p.Reconciler
-	backend := r.Runtime.(warmRuntime)
-	var err error
-	warmHash := warmFingerprint(w)
-	if w.Spec.NodeName != r.NodeName {
+	if p.Size == 0 || w.Spec.NodeName != r.NodeName {
+		reason = "no_allocation"
 		return nil, nil
 	}
+	// Since is the suspension time only while this Box is Suspended. A
+	// restore retry in another phase can still use the standard path.
+	if w.Status.Phase != "Suspended" {
+		reason = "not_suspended"
+		return nil, nil
+	}
+	if reason = warmCheckpointExclusion(w.Status.Since.Time, started); reason != "" {
+		return nil, nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	locked = time.Now()
+	backend := r.Runtime.(warmRuntime)
+	var err error
 	local, localMode := r.Client.(*runtimecontrol.Client)
 	if localMode {
 		record, e := local.LocalRecord(ctx, client.ObjectKeyFromObject(w))
@@ -570,19 +601,26 @@ func (p *WarmPool) acquire(ctx context.Context, w *api.ResumablePod) (result *co
 	}
 	for i := range pods {
 		pod := &pods[i]
-		if claimed, e := p.locallyClaimed(ctx, pod); e != nil {
-			return nil, e
-		} else if claimed {
-			continue
-		}
-		if localMode && len(pod.Spec.SchedulingGates) != 0 {
-			continue
-		}
 		owner := meta.GetControllerOf(pod)
 		if owner != nil && !owned(w, pod) {
 			continue
 		}
-		if pod.Annotations[warmSpec] != warmHash || pod.DeletionTimestamp != nil || !admittedDebugMount(w, pod, r.nodeBase()) || pod.Spec.RuntimeClassName == nil || *pod.Spec.RuntimeClassName != r.runtimeClass() {
+		if pod.Annotations[warmSpec] != warmHash || !admittedDebugMount(w, pod, r.nodeBase()) || pod.Spec.RuntimeClassName == nil || *pod.Spec.RuntimeClassName != r.runtimeClass() {
+			mismatched++
+			continue
+		}
+		if pod.DeletionTimestamp != nil || pod.Status.Phase == core.PodFailed || pod.Status.Phase == core.PodSucceeded {
+			unavailable++
+			continue
+		}
+		if claimed, e := p.locallyClaimed(ctx, pod); e != nil {
+			return nil, e
+		} else if claimed {
+			unavailable++
+			continue
+		}
+		if len(pod.Spec.SchedulingGates) != 0 {
+			preparing++
 			continue
 		}
 		if owned(w, pod) {
@@ -590,11 +628,13 @@ func (p *WarmPool) acquire(ctx context.Context, w *api.ResumablePod) (result *co
 			current := &core.Pod{}
 			if err := r.Get(ctx, client.ObjectKeyFromObject(pod), current); err != nil {
 				if apierrors.IsNotFound(err) {
+					unavailable++
 					continue
 				}
 				return nil, err
 			}
 			if current.UID != pod.UID || !owned(w, current) || current.DeletionTimestamp != nil || current.Annotations[warmSpec] != warmHash {
+				unavailable++
 				continue
 			}
 			pod = current
@@ -602,7 +642,12 @@ func (p *WarmPool) acquire(ctx context.Context, w *api.ResumablePod) (result *co
 		stateStarted := time.Now()
 		phase, deadline, err := backend.WarmState(ctx, pod)
 		stateTime += time.Since(stateStarted)
-		if err != nil || phase != "waiting" || time.Until(deadline) < 5*time.Second {
+		if err != nil || phase != "waiting" || time.Until(deadline) < warmLeaseMinRemaining {
+			if err == nil && (phase == "registered" || phase == "created") {
+				preparing++
+			} else {
+				unavailable++
+			}
 			// Recover an adoption whose CR status update was interrupted.
 			if owned(w, pod) {
 				if err = p.remove(ctx, pod); err != nil {
@@ -616,6 +661,7 @@ func (p *WarmPool) acquire(ctx context.Context, w *api.ResumablePod) (result *co
 				markPhase(w, "Restoring", assignmentMessage)
 				_, err := local.ClaimWarm(ctx, w, pod)
 				if errors.Is(err, runtimecontrol.ErrPodClaimed) {
+					unavailable++
 					continue
 				}
 				if err != nil {
@@ -633,12 +679,27 @@ func (p *WarmPool) acquire(ctx context.Context, w *api.ResumablePod) (result *co
 			patchTime += time.Since(patchStarted)
 			if err != nil {
 				if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+					unavailable++
 					continue // A cached candidate was already claimed or retired.
 				}
 				return nil, err
 			}
 		}
 		return pod, nil
+	}
+	switch {
+	case unavailable > 0:
+		reason = "lease_unavailable"
+	case preparing > 0:
+		reason = "not_ready"
+	case plan != nil && demand.allocated == 0:
+		reason = "no_allocation"
+	case mismatched > 0:
+		reason = "fingerprint_mismatch"
+	case demand.allocated > 0:
+		reason = "not_ready"
+	default:
+		reason = "no_allocation"
 	}
 	return nil, nil
 }

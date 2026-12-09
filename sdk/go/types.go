@@ -41,6 +41,7 @@ type SandboxInfo struct {
 	RevisionID      string       `json:"revisionId"`
 	TemplateName    string       `json:"templateName"`
 	TemplateVersion string       `json:"templateVersion"`
+	HarnessRevision string       `json:"harnessRevision,omitempty"`
 	ProfileID       string       `json:"profileId"`
 	Phase           string       `json:"phase"`
 	Generation      uint64       `json:"generation"`
@@ -181,13 +182,15 @@ type UpdateTemplateOptions struct {
 }
 
 type CreateRevisionOptions struct {
-	UserVersion  string `json:"userVersion"`
-	BaseImage    string `json:"baseImage"`
-	ProfileID    string `json:"profileId"`
-	BuildCommand string `json:"buildCommand,omitempty"`
-	RunCommand   string `json:"runCommand,omitempty"`
-	Platform     string `json:"platform,omitempty"`
-	WarmSlots    *int   `json:"warmSlots,omitempty"`
+	UserVersion     string `json:"userVersion"`
+	BaseImage       string `json:"baseImage"`
+	ProfileID       string `json:"profileId"`
+	BuildCommand    string `json:"buildCommand,omitempty"`
+	RunCommand      string `json:"runCommand,omitempty"`
+	HarnessImage    string `json:"harnessImage,omitempty"`
+	HarnessRevision string `json:"harnessRevision,omitempty"`
+	Platform        string `json:"platform,omitempty"`
+	WarmSlots       *int   `json:"warmSlots,omitempty"`
 }
 
 type TemplateRevision struct {
@@ -204,6 +207,8 @@ type TemplateRevision struct {
 	Image             string    `json:"image"`
 	BuildCommand      string    `json:"buildCommand,omitempty"`
 	RunCommand        string    `json:"runCommand,omitempty"`
+	HarnessImage      string    `json:"harnessImage,omitempty"`
+	HarnessRevision   string    `json:"harnessRevision,omitempty"`
 	Platform          string    `json:"platform,omitempty"`
 	CPU               float64   `json:"cpu"`
 	MemoryMiB         int64     `json:"memoryMiB"`

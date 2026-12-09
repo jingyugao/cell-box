@@ -85,6 +85,8 @@ type Config struct {
 	CommandDir string            `json:"commandDir,omitempty"`
 	Env        map[string]string `json:"env,omitempty"`
 	Tools      []Tool            `json:"tools,omitempty"`
+	// HarnessRevision pins a mounted workload for the lifetime of the Box.
+	HarnessRevision string `json:"harnessRevision,omitempty"`
 
 	// CredentialSources maps slots to trusted files. {boxId} is resolved only
 	// after the control plane binds this guest, including warm guests.

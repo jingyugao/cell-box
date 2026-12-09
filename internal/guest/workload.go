@@ -38,21 +38,24 @@ func (s *Server) selectedWorkload() (guestapi.Config, string, error) {
 	if !boxIDPattern.MatchString(id) {
 		return cfg, "", errors.New("invalid workload Box ID")
 	}
-	b, err := os.ReadFile(filepath.Join(root, "boxes", id))
-	if errors.Is(err, os.ErrNotExist) && cfg.Env[guestapi.ReleaseToolsEnv] != "" {
-		b, err = os.ReadFile(filepath.Join(root, "current"))
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		if mountedWorkload(cfg) {
-			return cfg, "", errors.New("no mounted workload has been published")
+	revision := cfg.HarnessRevision
+	if revision == "" {
+		b, err := os.ReadFile(filepath.Join(root, "boxes", id))
+		if errors.Is(err, os.ErrNotExist) && cfg.Env[guestapi.ReleaseToolsEnv] != "" {
+			b, err = os.ReadFile(filepath.Join(root, "current"))
 		}
-		return cfg, "", nil
+		if errors.Is(err, os.ErrNotExist) {
+			if mountedWorkload(cfg) {
+				return cfg, "", errors.New("no mounted workload has been published")
+			}
+			return cfg, "", nil
+		}
+		if err != nil {
+			return cfg, "", err
+		}
+		revision = strings.TrimSpace(string(b))
 	}
-	if err != nil {
-		return cfg, "", err
-	}
-	revision := strings.TrimSpace(string(b))
-	if !revisionPattern.MatchString(revision) {
+	if !guestapi.ValidReleaseDigest(revision) {
 		return cfg, "", errors.New("invalid workload revision")
 	}
 	entry := filepath.Join(root, "versions", revision, "launch")
@@ -78,7 +81,7 @@ func (s *Server) updateWorkload(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONLimit(w, r, &req, 256) {
 		return
 	}
-	if !revisionPattern.MatchString(req.Revision) {
+	if !guestapi.ValidReleaseDigest(req.Revision) {
 		http.Error(w, "invalid workload revision", 400)
 		return
 	}
@@ -155,7 +158,7 @@ func (s *Server) toolRelease() (root, revision string, err error) {
 			return "", "", err
 		}
 		revision := strings.TrimPrefix(target, "../versions/")
-		if !revisionPattern.MatchString(revision) || target != "../versions/"+revision {
+		if !guestapi.ValidReleaseDigest(revision) || target != "../versions/"+revision {
 			return "", "", errors.New("invalid platform tool revision")
 		}
 		return root, revision, nil

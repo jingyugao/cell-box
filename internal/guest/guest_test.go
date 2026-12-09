@@ -777,3 +777,37 @@ func TestIndependentPlatformSelection(t *testing.T) {
 		}
 	}
 }
+
+func TestPinnedHarnessIgnoresMutableWorkloadSelection(t *testing.T) {
+	root := t.TempDir()
+	pinned, other := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	entry := filepath.Join(root, "versions", pinned, "launch")
+	if err := os.MkdirAll(filepath.Dir(entry), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(entry, []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "boxes"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{"current", filepath.Join("boxes", "box-one")} {
+		if err := os.WriteFile(filepath.Join(root, file), []byte(other), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &Server{boxID: "box-one", cfg: guestapi.Config{
+		Command: []string{guestapi.Binary, "mounted-workload"}, HarnessRevision: pinned,
+		Env: map[string]string{guestapi.WorkloadReleasesEnv: root, guestapi.ReleaseToolsEnv: "tool"},
+	}}
+	cfg, revision, err := s.selectedWorkload()
+	if err != nil || revision != pinned || len(cfg.Command) != 1 || cfg.Command[0] != entry {
+		t.Fatalf("pinned workload selected %q with command %v: %v", revision, cfg.Command, err)
+	}
+	if err := os.Remove(entry); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.selectedWorkload(); !os.IsNotExist(err) {
+		t.Fatalf("missing pinned workload must fail: %v", err)
+	}
+}

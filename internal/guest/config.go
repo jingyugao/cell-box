@@ -28,6 +28,9 @@ type compiledTool struct {
 }
 
 func validateConfig(c guestapi.Config) (map[string]compiledTool, error) {
+	if c.HarnessRevision != "" && (!guestapi.ValidReleaseDigest(c.HarnessRevision) || c.Env[guestapi.WorkloadReleasesEnv] == "" || !mountedWorkload(c)) {
+		return nil, errors.New("a pinned Harness requires a digest and a mounted workload")
+	}
 	for _, key := range []string{guestapi.WorkloadReleasesEnv, guestapi.PlatformReleasesEnv} {
 		if dir := c.Env[key]; dir != "" && (!strings.HasPrefix(dir, "/var/lib/cellbox/shared/") || filepath.Clean(dir) != dir || strings.ContainsRune(dir, 0)) {
 			return nil, errors.New("release directory must be in the read-only shared mount")

@@ -212,6 +212,22 @@ func ParseRegistryReference(value, insecureRegistry string) (name.Reference, err
 	return ref, nil
 }
 
+// ParseRegistryDigest requires a digest-only reference to an immutable image.
+func ParseRegistryDigest(value, insecureRegistry string) (name.Digest, error) {
+	ref, err := ParseRegistryReference(value, insecureRegistry)
+	if err != nil {
+		return name.Digest{}, err
+	}
+	digest, ok := ref.(name.Digest)
+	repository, _, _ := strings.Cut(value, "@")
+	imageName := repository[strings.LastIndexByte(repository, '/')+1:]
+	if !ok || !strings.HasPrefix(digest.DigestStr(), "sha256:") || !strings.HasSuffix(value, "@"+digest.DigestStr()) ||
+		strings.ContainsRune(imageName, ':') {
+		return name.Digest{}, errors.New("an immutable repository@sha256:digest image is required")
+	}
+	return digest, nil
+}
+
 type ResolvedImage struct {
 	RegistryImage v1.Image
 	Source        string

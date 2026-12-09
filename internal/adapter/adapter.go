@@ -213,9 +213,10 @@ func (a Adapter) Rewrite(args []string) ([]string, error) {
 				}
 				return append(append([]string{}, args[:idx]...), "restore", "--defer-checkpoint", "--background", "--detach", id), nil
 			}
-			t, err = node.WaitWarm(a.Base, t.PodUID, id)
+			podUID := t.PodUID
+			t, err = node.WaitWarm(a.Base, podUID, id)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("wait for sandbox warm lease for Pod %s (sandbox %s): %w", podUID, id, err)
 			}
 			if err = node.EphemeralJSON(request, t); err != nil {
 				return nil, err
@@ -548,7 +549,7 @@ func (a Adapter) childStartArgs(args []string, idx int, id string) ([]string, er
 	if c.DeferredRestore {
 		t, err := node.WaitWarm(a.Base, c.Ticket.PodUID, c.SandboxID)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("wait for child warm lease for Pod %s (sandbox %s): %w", c.Ticket.PodUID, c.SandboxID, err)
 		}
 		if t.PodUID != c.Ticket.PodUID || t.PodName != c.Ticket.PodName || t.Namespace != c.Ticket.Namespace {
 			return nil, fmt.Errorf("child Pod identity changed while waiting for warm authorization")

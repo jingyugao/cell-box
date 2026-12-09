@@ -89,6 +89,14 @@ spec:
                   x-kubernetes-validations:
                     - rule: self == oldSelf
                       message: sharedReadOnlyHostPath is immutable
+                harnessHostPath:
+                  type: string
+                  minLength: 2
+                  maxLength: 4096
+                  pattern: '^/.*$'
+                  x-kubernetes-validations:
+                    - rule: self == oldSelf
+                      message: harnessHostPath is immutable
                 debugReadOnlyHostPath:
                   type: string
                   minLength: 2

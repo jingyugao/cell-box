@@ -71,8 +71,8 @@ func openTestManager(t *testing.T, dir string, builder Builder) *Manager {
 			}
 			return Profile{ID: id, CPU: 1, MemoryMiB: 512, Snapshot: json.RawMessage(`{"id":"p"}`)}, nil
 		},
-		FinalizeProfile: func(p Profile, _ BuildResult) (json.RawMessage, error) {
-			return append(json.RawMessage(nil), p.Snapshot...), nil
+		FinalizeProfile: func(_ context.Context, _ string, in BuildInput, _ BuildResult) (FinalizedProfile, error) {
+			return FinalizedProfile{Snapshot: in.Profile.Snapshot, HarnessRevision: in.HarnessRevision}, nil
 		},
 	})
 	if err != nil {

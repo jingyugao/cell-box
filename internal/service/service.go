@@ -144,14 +144,7 @@ func NewContext(parent context.Context, config Config, providers map[string]boxp
 			snapshot, marshalErr := json.Marshal(p)
 			return catalog.Profile{ID: p.ID, CPU: p.CPU, MemoryMiB: p.MemoryMiB, Snapshot: snapshot}, marshalErr
 		},
-		FinalizeProfile: func(base catalog.Profile, result catalog.BuildResult) (json.RawMessage, error) {
-			var p Profile
-			if err := json.Unmarshal(base.Snapshot, &p); err != nil {
-				return nil, err
-			}
-			p = applyImageConfiguration(p, result.Image, result.Command, result.WorkingDir, result.Env)
-			return json.Marshal(p)
-		},
+		FinalizeProfile: s.finalizeImageProfile,
 	})
 	if err != nil {
 		cancel()
@@ -495,7 +488,7 @@ func runtimeSpec(b boxRecord) boxprovider.Spec {
 	if b.Box.HTTPService != nil {
 		httpPort = b.Box.HTTPService.Port
 	}
-	return boxprovider.Spec{HTTPPort: httpPort, Inventory: metadata, Mounts: b.VolumeMounts, HomeVolumeUID: b.HomeVolumeUID, BoxID: b.Box.ID, Image: b.Profile.Image, Config: config, GuestIdentity: b.GuestIdentity, CPU: b.Profile.CPU, MemoryMiB: b.Profile.MemoryMiB, Namespace: b.Profile.Namespace, NodeName: b.Profile.NodeName, GuestBinaryHostPath: b.Profile.GuestBinaryHostPath, SharedReadOnlyHostPath: b.Profile.SharedReadOnlyHostPath, DebugReadOnlyHostPath: b.Profile.DebugReadOnlyHostPath, DebugReadWriteHostPath: b.Profile.DebugReadWriteHostPath, PersistentHome: b.Profile.PersistentHome, Staged: b.Staged}
+	return boxprovider.Spec{HTTPPort: httpPort, Inventory: metadata, Mounts: b.VolumeMounts, HomeVolumeUID: b.HomeVolumeUID, BoxID: b.Box.ID, Image: b.Profile.Image, Config: config, GuestIdentity: b.GuestIdentity, CPU: b.Profile.CPU, MemoryMiB: b.Profile.MemoryMiB, Namespace: b.Profile.Namespace, NodeName: b.Profile.NodeName, GuestBinaryHostPath: b.Profile.GuestBinaryHostPath, SharedReadOnlyHostPath: b.Profile.SharedReadOnlyHostPath, HarnessHostPath: b.Profile.HarnessHostPath, DebugReadOnlyHostPath: b.Profile.DebugReadOnlyHostPath, DebugReadWriteHostPath: b.Profile.DebugReadWriteHostPath, PersistentHome: b.Profile.PersistentHome, Staged: b.Staged}
 }
 func (s *Service) rawBox(id string) (boxRecord, error) {
 	return s.store.BoxRecord(id)
@@ -987,7 +980,7 @@ func (s *Service) create(client string, input createRequest, archiveID string, a
 		}
 		b := boxRecord{Box: Box{HTTPService: input.HTTPService, ID: id, TemplateID: tmpl.Template.ID, RevisionID: tmpl.RevisionID, TemplateName: tmpl.Template.Name, TemplateVersion: tmpl.Template.Version,
 			OwnerKey: input.OwnerKey, ProfileID: profile.ID, Phase: phase, Version: 1, Image: profile.Image, Workspace: profile.Guest.Workspace,
-			Capabilities: profileCapabilities(profile), OperationID: op.ID, CreatedAt: time.Now().UTC()},
+			HarnessRevision: profile.Guest.HarnessRevision, Capabilities: profileCapabilities(profile), OperationID: op.ID, CreatedAt: time.Now().UTC()},
 			ClientID: client, Profile: profile, Staged: archiveID != "" || input.Staged, RestoreComplete: input.Staged && archiveID == "", RestoreArchiveID: archiveID, AcceptImageChange: acceptImageChange}
 		if profile.Provider == "resumable-k8s-pod" || profile.Provider == "local-runsc" {
 			b.GuestIdentity = randomID("guest-")

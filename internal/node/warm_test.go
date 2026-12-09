@@ -17,6 +17,49 @@ import (
 	"time"
 )
 
+func TestWaitWarmReportsWatcherSetupFailure(t *testing.T) {
+	_, err := WaitWarm(t.TempDir(), "pod", "sandbox")
+	if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "wait warm lease watcher") {
+		t.Fatalf("watcher setup error lost the stage or underlying cause: %v", err)
+	}
+}
+
+func TestWarmActivatesPreviouslyAssignedStagedLease(t *testing.T) {
+	ctx := t.Context()
+	base := t.TempDir()
+	bin := filepath.Join(base, "runsc")
+	if err := os.WriteFile(bin, []byte("runsc"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	backend := &Backend{Base: base, Runsc: bin, Images: imageClient{id: "image-id"}}
+	w := testWorkload("owner", "snapshot", "spec", "image")
+	w.Spec.Container.Args = []string{"serve", "--config-base64", "e30=", "--staged"}
+	pod := &core.Pod{ObjectMeta: meta.ObjectMeta{UID: "pod", Name: "pod", Namespace: "test"}}
+	// This staged profile has no routing marker or selected volumes, so its
+	// pre-normalization warm key was its ordinary spec fingerprint.
+	if err := backend.RegisterWarm(ctx, pod, api.SpecFingerprint(w)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := warmUpdate(base, string(pod.UID), false, func(l *WarmLease) error {
+		l.Phase, l.Deadline = "waiting", time.Now().Add(time.Minute)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	testCheckpoint(t, base, string(w.UID), w.Status.Snapshot, w.Status.SpecHash, "image-id", bin)
+	if _, err := backend.ActivateWarm(ctx, w, pod); err == nil {
+		t.Fatal("legacy fingerprint was accepted without an existing assignment")
+	}
+	w.Status.Phase, w.Status.PodUID = "Restoring", string(pod.UID)
+	if ok, err := backend.ActivateWarm(ctx, w, pod); !ok || err != nil {
+		t.Fatalf("previously assigned staged lease was not recovered: active=%v err=%v", ok, err)
+	}
+	lease, err := backend.WarmStatus(ctx, pod)
+	if err != nil || lease.Phase != "claimed" {
+		t.Fatalf("activation did not claim the lease: phase=%q err=%v", lease.Phase, err)
+	}
+}
+
 func TestWarmPersistentHomeAuthorization(t *testing.T) {
 	ctx := context.Background()
 	base := t.TempDir()

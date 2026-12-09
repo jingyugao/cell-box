@@ -69,6 +69,7 @@ type Spec struct {
 	Container              core.Container     `json:"container"`
 	GuestBinaryHostPath    string             `json:"guestBinaryHostPath,omitempty"`
 	SharedReadOnlyHostPath string             `json:"sharedReadOnlyHostPath,omitempty"`
+	HarnessHostPath        string             `json:"harnessHostPath,omitempty"`
 	DebugReadOnlyHostPath  string             `json:"debugReadOnlyHostPath,omitempty"`
 	DebugReadWriteHostPath string             `json:"debugReadWriteHostPath,omitempty"`
 	PersistentHome         bool               `json:"persistentHome,omitempty"`

@@ -134,7 +134,7 @@ func DeferredRestore(base, uid, name, namespace, sid string) (deferred bool, err
 func WaitWarm(base, uid, sid string) (Ticket, error) {
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
-		return Ticket{}, err
+		return Ticket{}, fmt.Errorf("wait warm lease watcher: create inotify watcher: %w", err)
 	}
 	asyncClose := false
 	defer func() {
@@ -153,7 +153,7 @@ func WaitWarm(base, uid, sid string) (Ticket, error) {
 	// Watch the directory before publishing waiting: authorization replaces
 	// the lease atomically, so a watch on the old file inode would miss it.
 	if err = watcher.Add(filepath.Join(base, "warm")); err != nil {
-		return Ticket{}, err
+		return Ticket{}, fmt.Errorf("wait warm lease watcher: watch lease directory: %w", err)
 	}
 	initial, err := warmUpdate(base, uid, false, func(l *WarmLease) error {
 		if l.SID != sid || l.Phase != "created" {
@@ -213,7 +213,7 @@ checkLease:
 						return Ticket{}, fmt.Errorf("warm authorization watcher closed")
 					}
 					if err != fsnotify.ErrEventOverflow {
-						return Ticket{}, err
+						return Ticket{}, fmt.Errorf("wait warm lease watcher: %w", err)
 					}
 					continue checkLease
 				}
@@ -248,8 +248,15 @@ func (b *Backend) ActivateWarm(ctx context.Context, w *api.ResumablePod, p *core
 	if l.Phase == "expired" || (l.Phase == "waiting" && !time.Now().Before(l.Deadline)) {
 		return true, backend.ErrWarmExpired
 	}
-	if l.SpecHash != api.WarmSpecFingerprint(w) || w.Status.Snapshot == "" {
+	if w.Status.Snapshot == "" {
 		return true, fmt.Errorf("incompatible warm restore")
+	}
+	if l.SpecHash != api.WarmSpecFingerprint(w) {
+		// A controller restart can pick up a durable assignment before its
+		// waiting lease was activated. New claims use the normalized key.
+		if w.Status.Phase != "Restoring" || w.Status.PodUID != string(p.UID) || l.SpecHash != api.LegacyWarmSpecFingerprint(w) {
+			return true, fmt.Errorf("incompatible warm restore")
+		}
 	}
 	_, mountSpan := telemetry.Start(ctx, "node.warm.activate.mounts")
 	mounts, err := b.prepareVolumeMounts(w, w.Status.Cycle == 1 && w.Status.Snapshot == "")

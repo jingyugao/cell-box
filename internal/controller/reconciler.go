@@ -191,6 +191,10 @@ func hostVolumes(w *api.ResumablePod, nodeBases ...string) []core.Volume {
 		directory := core.HostPathDirectory
 		volumes = append(volumes, core.Volume{Name: "shared", VolumeSource: core.VolumeSource{HostPath: &core.HostPathVolumeSource{Path: w.Spec.SharedReadOnlyHostPath, Type: &directory}}})
 	}
+	if host := w.Spec.HarnessHostPath; host != "" {
+		directory := core.HostPathDirectory
+		volumes = append(volumes, core.Volume{Name: "harness", VolumeSource: core.VolumeSource{HostPath: &core.HostPathVolumeSource{Path: host, Type: &directory}}})
+	}
 	return volumes
 }
 func hostMounts(w *api.ResumablePod) []core.VolumeMount {
@@ -203,6 +207,10 @@ func hostMounts(w *api.ResumablePod) []core.VolumeMount {
 	}
 	if w.Spec.SharedReadOnlyHostPath != "" {
 		mounts = append(mounts, core.VolumeMount{Name: "shared", MountPath: api.SharedMountPath, ReadOnly: true})
+	}
+	if w.Spec.HarnessHostPath != "" {
+		mounts = append(mounts, core.VolumeMount{Name: "harness", MountPath: api.SharedMountPath + "/harness", ReadOnly: true},
+			core.VolumeMount{Name: "shared", SubPath: "harness/boxes", MountPath: api.SharedMountPath + "/harness/boxes", ReadOnly: true})
 	}
 	return mounts
 }
@@ -285,6 +293,9 @@ func validate(w *api.ResumablePod, nodeBases ...string) error {
 	}
 	if host := w.Spec.GuestBinaryHostPath; host != "" && (!api.ValidGuestBinaryHostPath(host) || len(c.Command) != 1 || c.Command[0] != api.GuestBinaryMountPath) {
 		return fmt.Errorf("invalid Guest bootstrap mount or container entrypoint")
+	}
+	if !api.ValidHarnessMount(w.Spec.SharedReadOnlyHostPath, w.Spec.HarnessHostPath) {
+		return fmt.Errorf("invalid separate Harness mount")
 	}
 	if host := w.Spec.SharedReadOnlyHostPath; host != "" &&
 		(!path.IsAbs(host) || path.Clean(host) != host || host == "/" || len(host) > 4096 || strings.ContainsAny(host, "\x00\r\n")) {

@@ -10,16 +10,26 @@ import (
 	core "k8s.io/api/core/v1"
 )
 
-// WarmSpecFingerprint omits the Box's volume selection and routing marker;
-// neither changes the empty warm sandbox that will receive its checkpoint.
+// WarmSpecFingerprint omits the Box's volume selection, routing marker and
+// Guest staging flag when comparing empty warm sandboxes.
 func WarmSpecFingerprint(w *ResumablePod) string {
+	return warmSpecFingerprint(w, guestapi.WarmComparisonArgs)
+}
+
+// LegacyWarmSpecFingerprint identifies in-flight warm assignments created
+// before the staging flag was omitted from warm comparisons.
+func LegacyWarmSpecFingerprint(w *ResumablePod) string {
+	return warmSpecFingerprint(w, guestapi.WithoutInstanceID)
+}
+
+func warmSpecFingerprint(w *ResumablePod, normalize func([]string) []string) string {
 	if w == nil {
 		return ""
 	}
 	copy := w.DeepCopy()
 	copy.Spec.HomeVolumeUID = ""
 	copy.Spec.Mounts = nil
-	copy.Spec.Container.Args = guestapi.WithoutInstanceID(copy.Spec.Container.Args)
+	copy.Spec.Container.Args = normalize(copy.Spec.Container.Args)
 	return SpecFingerprint(copy)
 }
 
@@ -60,6 +70,12 @@ func SpecFingerprint(w *ResumablePod) string {
 			Ports                  []core.ServicePort
 			DebugReadWriteHostPath string
 		}{legacy.Node, legacy.Container, legacy.Ports, w.Spec.DebugReadWriteHostPath})
+	}
+	if w.Spec.HarnessHostPath != "" {
+		b, _ = json.Marshal(struct {
+			Legacy          json.RawMessage
+			HarnessHostPath string
+		}{b, w.Spec.HarnessHostPath})
 	}
 	if w.Spec.PersistentHome {
 		b, _ = json.Marshal(struct {
