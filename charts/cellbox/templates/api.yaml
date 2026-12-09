@@ -29,9 +29,20 @@
 {{- if eq $storageClaim "" }}
   {{- if or (not (hasPrefix "/" $storageHostPath)) (eq $storageHostPath "/") (hasSuffix "/" $storageHostPath) (contains "//" $storageHostPath) (regexMatch "(^|/)\\.{1,2}(/|$)" $storageHostPath) }}{{- fail "storage.hostPath must be a clean absolute path other than /" }}{{- end }}
 {{- end }}
+{{- $workloadHostPaths := .Values.api.workloadHostPaths | default list }}
+{{- $workloadExistingMounts := list $nodeBase $runscRoot .Values.controller.criDirectory }}
+{{- range $i, $hostPath := $workloadHostPaths }}
+  {{- if or (not (hasPrefix "/" $hostPath)) (eq $hostPath "/") (hasSuffix "/" $hostPath) (contains "//" $hostPath) (regexMatch "(^|/)\\.{1,2}(/|$)" $hostPath) }}{{- fail (printf "api.workloadHostPaths[%d] must be a clean absolute path other than /" $i) }}{{- end }}
+  {{- if has $hostPath (list "/var/lib/cellbox-data" "/tmp" "/usr/local/bin") }}{{- fail (printf "api.workloadHostPaths[%d] conflicts with a server mount" $i) }}{{- end }}
+{{- end }}
+{{- if ne (len $workloadHostPaths) (len (uniq $workloadHostPaths)) }}{{- fail "api.workloadHostPaths must not contain duplicates" }}{{- end }}
 {{- range $i, $profile := (.Values.api.config.profiles | default list) }}
   {{- if and (hasKey $profile "namespace") (ne (get $profile "namespace" | toString) $.Release.Namespace) }}{{- fail (printf "api.config.profiles[%d].namespace must match the release namespace" $i) }}{{- end }}
   {{- if and (hasKey $profile "nodeName") (ne (get $profile "nodeName" | toString) $serverNode) }}{{- fail (printf "api.config.profiles[%d].nodeName must match server.nodeName" $i) }}{{- end }}
+  {{- if $profile.workloadHotSwitch }}
+    {{- if not (has ($profile.sharedReadOnlyHostPath | default "") $workloadHostPaths) }}{{- fail (printf "api.config.profiles[%d] workloadHotSwitch requires sharedReadOnlyHostPath in api.workloadHostPaths" $i) }}{{- end }}
+    {{- if and $profile.harnessHostPath (not (has $profile.harnessHostPath $workloadHostPaths)) }}{{- fail (printf "api.config.profiles[%d] workloadHotSwitch requires harnessHostPath in api.workloadHostPaths" $i) }}{{- end }}
+  {{- end }}
 {{- end }}
 apiVersion: apps/v1
 kind: Deployment
@@ -137,6 +148,8 @@ spec:
             - {{ .Values.buildkit.registryHost | quote }}
             {{- end }}
           env:
+            - name: CELLBOX_WORKLOAD_HOST_PATHS
+              value: {{ $workloadHostPaths | toJson | quote }}
             - name: NODE_NAME
               valueFrom:
                 fieldRef:
@@ -180,6 +193,12 @@ spec:
             privileged: true
             runAsUser: 0
           volumeMounts:
+            {{- range $i, $hostPath := $workloadHostPaths }}
+            {{- if not (has $hostPath $workloadExistingMounts) }}
+            - name: workload-host-{{ $i }}
+              mountPath: {{ $hostPath | quote }}
+            {{- end }}
+            {{- end }}
             - name: object-storage
               mountPath: /etc/cellbox-storage
               readOnly: true
@@ -268,6 +287,14 @@ spec:
               readOnly: true
         {{- end }}
       volumes:
+        {{- range $i, $hostPath := $workloadHostPaths }}
+        {{- if not (has $hostPath $workloadExistingMounts) }}
+        - name: workload-host-{{ $i }}
+          hostPath:
+            path: {{ $hostPath | quote }}
+            type: Directory
+        {{- end }}
+        {{- end }}
         - name: object-storage
           configMap:
             name: cellbox-object-storage

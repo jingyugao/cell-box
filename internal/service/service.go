@@ -87,6 +87,11 @@ func NewContext(parent context.Context, config Config, providers map[string]boxp
 		return nil, err
 	}
 	for _, p := range config.Profiles {
+		if p.WorkloadHotSwitch {
+			if err := validateWorkloadAccess(p); err != nil {
+				return nil, fmt.Errorf("profile %s workloadHotSwitch host paths inaccessible: %w", p.ID, err)
+			}
+		}
 		if p.MountGuest && p.GuestBinaryHostPath == "" {
 			return nil, fmt.Errorf("profile %s has no published Guest bootstrap", p.ID)
 		}
@@ -855,6 +860,9 @@ func (s *Service) quiesceGuest(ctx context.Context, b boxRecord) error {
 func (s *Service) provision(ctx context.Context, id string) (Box, error) {
 	b, err := s.rawBox(id)
 	if err != nil {
+		return Box{}, err
+	}
+	if err := s.ensureWorkloadSelector(ctx, b); err != nil {
 		return Box{}, err
 	}
 	if err := s.prepareBoxVolume(ctx, b); err != nil {

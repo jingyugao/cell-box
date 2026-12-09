@@ -14,6 +14,7 @@ import (
 	"syscall"
 
 	"github.com/jingyugao/cell-box/api/agentconfig"
+	api "github.com/jingyugao/cell-box/api/v1alpha1"
 	"github.com/jingyugao/cell-box/internal/agents"
 	"github.com/jingyugao/cell-box/internal/guestapi"
 	"golang.org/x/sys/unix"
@@ -26,6 +27,10 @@ func mountedWorkload(cfg guestapi.Config) bool {
 // The control plane owns both the per-Box selection and the immutable executables.
 // A release-native profile can boot directly from the published default.
 func (s *Server) selectedWorkload() (guestapi.Config, string, bool, error) {
+	return s.selectedWorkloadAt(filepath.Join(api.SharedMountPath, ".cellbox-workload", "boxes"))
+}
+
+func (s *Server) selectedWorkloadAt(selectorDir string) (guestapi.Config, string, bool, error) {
 	cfg := s.cfg
 	s.identityMu.Lock()
 	id := s.boxID
@@ -38,11 +43,14 @@ func (s *Server) selectedWorkload() (guestapi.Config, string, bool, error) {
 		return cfg, "", false, errors.New("invalid workload Box ID")
 	}
 	revision := cfg.HarnessRevision
-	if revision == "" || cfg.WorkloadHotSwitch {
-		b, err := os.ReadFile(filepath.Join(root, "boxes", id))
-		if errors.Is(err, os.ErrNotExist) && cfg.WorkloadHotSwitch && revision != "" {
-			b, err = []byte(revision), nil
+	if cfg.WorkloadHotSwitch {
+		b, err := os.ReadFile(filepath.Join(selectorDir, id))
+		if err != nil {
+			return cfg, "", false, fmt.Errorf("Cellbox workload selector unavailable: %w", err)
 		}
+		revision = strings.TrimSpace(string(b))
+	} else if revision == "" {
+		b, err := os.ReadFile(filepath.Join(root, "boxes", id))
 		if errors.Is(err, os.ErrNotExist) && cfg.Env[guestapi.ReleaseToolsEnv] != "" {
 			b, err = os.ReadFile(filepath.Join(root, "current"))
 		}

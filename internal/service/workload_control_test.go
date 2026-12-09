@@ -2,14 +2,19 @@ package service
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	api "github.com/jingyugao/cell-box/api/v1alpha1"
+	"github.com/jingyugao/cell-box/internal/boxprovider"
 	"github.com/jingyugao/cell-box/internal/guestapi"
 )
 
@@ -58,7 +63,7 @@ func TestWorkloadControlCASAndIdempotency(t *testing.T) {
 	if result.State != "failed" || result.ActiveRevision != active || result.DesiredRevision != target || result.Error == nil || result.Error.Code != "GUEST_READY_UNAVAILABLE" {
 		t.Fatalf("result %+v", result)
 	}
-	selector, err := os.ReadFile(filepath.Join(b.Profile.SharedReadOnlyHostPath, "harness", "boxes", b.Box.ID))
+	selector, err := os.ReadFile(filepath.Join(b.Profile.SharedReadOnlyHostPath, ".cellbox-workload", "boxes", b.Box.ID))
 	if err != nil || string(selector) != active+"\n" {
 		t.Fatalf("selector %q: %v", selector, err)
 	}
@@ -128,7 +133,7 @@ func TestWorkloadRecoveryAtDurablePoints(t *testing.T) {
 			} else if got.State != state {
 				t.Fatalf("got %+v", got)
 			}
-			data, err := os.ReadFile(filepath.Join(b.Profile.SharedReadOnlyHostPath, "harness", "boxes", b.Box.ID))
+			data, err := os.ReadFile(filepath.Join(b.Profile.SharedReadOnlyHostPath, ".cellbox-workload", "boxes", b.Box.ID))
 			if err != nil || string(data) != selected+"\n" {
 				t.Fatalf("selector %q %v", data, err)
 			}
@@ -162,7 +167,7 @@ func TestWorkloadConcurrentIdempotencyAndSelectorAtomicity(t *testing.T) {
 	if accepted != 1 {
 		t.Fatalf("accepted %d operations", accepted)
 	}
-	file := filepath.Join(b.Profile.SharedReadOnlyHostPath, "harness", "boxes", b.Box.ID)
+	file := filepath.Join(b.Profile.SharedReadOnlyHostPath, ".cellbox-workload", "boxes", b.Box.ID)
 	done := make(chan struct{})
 	errs := make(chan error, 1)
 	go func() {
@@ -237,7 +242,7 @@ func TestWorkloadCandidateValidationPrecedesIntent(t *testing.T) {
 		wantStatus(t, status, 400, body)
 		status, body = f.call(t, "GET", url+"?requestId=invalid", testClientToken, "", nil)
 		wantStatus(t, status, 404, body)
-		if _, err := os.Stat(filepath.Join(b.Profile.SharedReadOnlyHostPath, "harness", "boxes", b.Box.ID)); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(b.Profile.SharedReadOnlyHostPath, ".cellbox-workload", "boxes", b.Box.ID)); !os.IsNotExist(err) {
 			t.Fatalf("candidate changed selector: %v", err)
 		}
 	}
@@ -247,4 +252,179 @@ func TestWorkloadCandidateValidationPrecedesIntent(t *testing.T) {
 	}
 	status, body := f.call(t, "PUT", url, testClientToken, "", request)
 	wantStatus(t, status, 202, body)
+}
+
+func TestWorkloadRecoveryMigratesPinAndRemovesOrphans(t *testing.T) {
+	f, b, active, target := workloadFixture(t)
+	legacy := filepath.Join(b.Profile.SharedReadOnlyHostPath, "harness", "boxes", b.Box.ID)
+	if err := os.MkdirAll(filepath.Dir(legacy), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacy, []byte(target), 0644); err != nil {
+		t.Fatal(err)
+	}
+	orphan := b
+	orphan.Box.ID = "orphan"
+	if err := f.service.store.Write(context.Background(), func(tx *storeTx) error {
+		return putWorkload(tx, orphan, workloadStatus{ActiveRevision: target, RequestID: "old"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.reopen(t)
+	got, err := readRecord[workloadStatus](context.Background(), f.service.store.db, workloadStatusKind, b.Box.ID)
+	if err != nil || got.ActiveRevision != active || got.State != "idle" {
+		t.Fatalf("migrated status %+v: %v", got, err)
+	}
+	data, err := os.ReadFile(filepath.Join(b.Profile.SharedReadOnlyHostPath, ".cellbox-workload", "boxes", b.Box.ID))
+	if err != nil || string(data) != active+"\n" {
+		t.Fatalf("selector %q: %v", data, err)
+	}
+	for _, kind := range []string{workloadStatusKind, workloadRequestKind} {
+		var count int
+		if err := f.service.store.db.QueryRow("SELECT count(*) FROM runtime_records WHERE kind=? AND box_id=?", kind, orphan.Box.ID).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("orphan %s count %d: %v", kind, count, err)
+		}
+	}
+}
+
+func TestWorkloadRetentionDeletesOnlyPurgedBoxHistory(t *testing.T) {
+	store := newTestStore(t)
+	for _, phase := range []string{"deleted", "running"} {
+		b := coreBox(phase)
+		b.Box.Phase = phase
+		b.Box.OperationID = ""
+		if err := store.Write(context.Background(), func(tx *storeTx) error {
+			if err := tx.PutBox(b); err != nil {
+				return err
+			}
+			return putWorkload(tx, b, workloadStatus{ActiveRevision: strings.Repeat("a", 64), RequestID: "request"})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Prune(context.Background(), time.Now(), time.Hour, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"boxes", workloadStatusKind, workloadRequestKind} {
+		for _, id := range []string{"deleted", "running"} {
+			var n int
+			if err := store.db.QueryRow("SELECT count(*) FROM runtime_records WHERE kind=? AND box_id=?", kind, id).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			if (id == "deleted" && n != 0) || (id == "running" && n != 1) {
+				t.Fatalf("%s %s count=%d", kind, id, n)
+			}
+		}
+	}
+}
+
+func TestWorkloadRetentionRollsBackHistoryWhenBoxDeleteFails(t *testing.T) {
+	store := newTestStore(t)
+	b := coreBox("deleted")
+	b.Box.Phase, b.Box.OperationID = "deleted", ""
+	if err := store.Write(context.Background(), func(tx *storeTx) error {
+		if err := tx.PutBox(b); err != nil {
+			return err
+		}
+		return putWorkload(tx, b, workloadStatus{ActiveRevision: strings.Repeat("a", 64), RequestID: "req"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`CREATE TRIGGER fail_box_delete BEFORE DELETE ON runtime_records WHEN OLD.kind='boxes' BEGIN SELECT RAISE(ABORT, 'test rollback'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Prune(context.Background(), time.Now(), time.Hour, time.Hour); err == nil {
+		t.Fatal("expected transaction failure")
+	}
+	for _, kind := range []string{"boxes", workloadStatusKind, workloadRequestKind} {
+		var count int
+		if err := store.db.QueryRow("SELECT count(*) FROM runtime_records WHERE kind=? AND box_id=?", kind, b.Box.ID).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("%s count %d: %v", kind, count, err)
+		}
+	}
+}
+
+func TestWorkloadControlRejectsPresentEmptyFields(t *testing.T) {
+	f, b, active, _ := workloadFixture(t)
+	url := "/v1/boxes/" + b.Box.ID + "/workload"
+	for _, fields := range []map[string]any{
+		{"requestId": ""}, {"requestId": nil}, {"expectedRevision": nil}, {"expectedRevision": ""},
+		{"expectedRevision": nil, "requestId": ""}, {"expectedRevision": active}, {"requestId": "req"},
+		{"expectedRevision": active, "requestId": nil}, {"expectedRevision": nil, "requestId": "req"},
+	} {
+		fields["revision"] = active
+		code, body := f.call(t, "PUT", url, testClientToken, "", fields)
+		wantStatus(t, code, 400, body)
+	}
+	for _, revision := range []any{nil, ""} {
+		code, body := f.call(t, "PUT", url, testClientToken, "", map[string]any{"revision": revision, "expectedRevision": active, "requestId": "req"})
+		wantStatus(t, code, 400, body)
+	}
+	code, body := f.call(t, "PUT", url, testClientToken, "", map[string]any{"expectedRevision": active, "requestId": "req"})
+	wantStatus(t, code, 400, body)
+	_, err := readRecord[workloadStatus](context.Background(), f.service.store.db, workloadStatusKind, b.Box.ID)
+	if !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("unexpected intent: %v", err)
+	}
+}
+
+func TestWorkloadHostAccessValidation(t *testing.T) {
+	_, b, _, _ := workloadFixture(t)
+	if err := validateWorkloadAccess(b.Profile); err != nil {
+		t.Fatal(err)
+	}
+	b.Profile.HarnessHostPath = filepath.Join(t.TempDir(), "missing")
+	if err := validateWorkloadAccess(b.Profile); err == nil {
+		t.Fatal("missing release path accepted")
+	}
+	b.Profile.SharedReadOnlyHostPath = filepath.Join(t.TempDir(), "missing")
+	if err := validateWorkloadAccess(b.Profile); err == nil {
+		t.Fatal("missing selector path accepted")
+	}
+}
+
+func TestHotSwitchProfileRequiresAccessiblePathsAtStartup(t *testing.T) {
+	f, b, _, _ := workloadFixture(t)
+	p := b.Profile
+	p.Image = "example.invalid/agent@sha256:" + strings.Repeat("a", 64)
+	cfg := f.config
+	cfg.DataDir = t.TempDir()
+	cfg.Profiles = []Profile{p}
+	providers := map[string]boxprovider.Provider{"local-runsc": f.provider}
+	svc, err := New(cfg, providers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Profiles[0].SharedReadOnlyHostPath = filepath.Join(t.TempDir(), "missing")
+	_, err = New(cfg, providers)
+	if err == nil || !strings.Contains(err.Error(), "workloadHotSwitch host paths inaccessible") {
+		t.Fatalf("unexpected startup result: %v", err)
+	}
+}
+
+func TestWorkloadHostAccessRequiresHelmDeclaredMounts(t *testing.T) {
+	_, b, _, _ := workloadFixture(t)
+	t.Setenv("CELLBOX_WORKLOAD_HOST_PATHS", "[]")
+	if err := validateWorkloadAccess(b.Profile); err == nil {
+		t.Fatal("undeclared path accepted")
+	}
+	t.Setenv("CELLBOX_WORKLOAD_HOST_PATHS", "[")
+	if err := validateWorkloadAccess(b.Profile); err == nil {
+		t.Fatal("invalid mount list accepted")
+	}
+	data, err := json.Marshal([]string{b.Profile.SharedReadOnlyHostPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CELLBOX_WORKLOAD_HOST_PATHS", string(data))
+	if err := validateWorkloadAccess(b.Profile); err != nil {
+		t.Fatal(err)
+	}
+	b.Profile.HarnessHostPath = b.Profile.SharedReadOnlyHostPath + "/harness"
+	if err := validateWorkloadAccess(b.Profile); err == nil {
+		t.Fatal("undeclared separate harness path accepted")
+	}
 }

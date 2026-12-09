@@ -12,16 +12,21 @@ import (
 
 func (s *Service) updateWorkload(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		Revision         string  `json:"revision"`
-		ExpectedRevision *string `json:"expectedRevision"`
-		RequestID        string  `json:"requestId"`
+		Revision         string          `json:"revision"`
+		ExpectedRevision json.RawMessage `json:"expectedRevision"`
+		RequestID        json.RawMessage `json:"requestId"`
 	}
 	if err := decodeOptionalLimit(w, r, &input, 4096); err != nil {
 		fail(w, err)
 		return
 	}
-	if input.ExpectedRevision != nil || input.RequestID != "" {
-		s.switchWorkload(w, r, input.Revision, input.ExpectedRevision, input.RequestID)
+	if input.ExpectedRevision != nil || input.RequestID != nil {
+		var expected, requestID string
+		if len(input.ExpectedRevision) == 0 || len(input.RequestID) == 0 || string(input.ExpectedRevision) == "null" || string(input.RequestID) == "null" || json.Unmarshal(input.ExpectedRevision, &expected) != nil || json.Unmarshal(input.RequestID, &requestID) != nil {
+			fail(w, apiError("INVALID_REQUEST", "revision, expectedRevision and a valid requestId are required"))
+			return
+		}
+		s.switchWorkload(w, r, input.Revision, &expected, requestID)
 		return
 	}
 	unlock := s.workloads.lock(r.PathValue("id"))

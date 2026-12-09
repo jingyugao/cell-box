@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -192,12 +193,67 @@ func workloadPaths(p Profile) (selectorRoot, releaseRoot string, err error) {
 	if !ok || path.Clean(root) != root || relative == "" {
 		return "", "", errors.New("invalid mounted release path")
 	}
-	selectorRoot = filepath.Join(p.SharedReadOnlyHostPath, filepath.FromSlash(relative))
-	releaseRoot = selectorRoot
+	selectorRoot = filepath.Join(p.SharedReadOnlyHostPath, ".cellbox-workload")
+	releaseRoot = filepath.Join(p.SharedReadOnlyHostPath, filepath.FromSlash(relative))
 	if p.HarnessHostPath != "" {
 		releaseRoot = p.HarnessHostPath
 	}
 	return selectorRoot, releaseRoot, nil
+}
+
+// Check the actual service container paths before advertising the capability.
+func validateWorkloadAccess(p Profile) error {
+	// Helm supplies the exact hostPath mounts even when profiles live in an
+	// external Secret; an image-local directory is not evidence of host access.
+	if raw, ok := os.LookupEnv("CELLBOX_WORKLOAD_HOST_PATHS"); ok {
+		var paths []string
+		if err := json.Unmarshal([]byte(raw), &paths); err != nil {
+			return fmt.Errorf("invalid CELLBOX_WORKLOAD_HOST_PATHS: %w", err)
+		}
+		required := []string{p.SharedReadOnlyHostPath}
+		if p.HarnessHostPath != "" {
+			required = append(required, p.HarnessHostPath)
+		}
+		for _, wanted := range required {
+			found := false
+			for _, mounted := range paths {
+				if mounted == wanted {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return fmt.Errorf("workload host path %s is not declared as a server mount", wanted)
+			}
+		}
+	}
+	dir, err := openSelectorRoot(p)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	name := ".access-" + randomID("")
+	fd, err := unix.Openat(int(dir.Fd()), name, unix.O_CREAT|unix.O_EXCL|unix.O_WRONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
+	if err != nil {
+		return err
+	}
+	err = unix.Close(fd)
+	removeErr := unix.Unlinkat(int(dir.Fd()), name, 0)
+	if err != nil {
+		return err
+	}
+	if removeErr != nil {
+		return removeErr
+	}
+	_, release, err := workloadPaths(p)
+	if err != nil {
+		return err
+	}
+	fd, err = unix.Openat2(unix.AT_FDCWD, release, &unix.OpenHow{Flags: unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS})
+	if err != nil {
+		return err
+	}
+	return unix.Close(fd)
 }
 
 func validateWorkloadCandidate(p Profile, revision string) error {
@@ -346,48 +402,57 @@ func trustedSelectorDir(dir *os.File) error {
 	return nil
 }
 
+// ensureWorkloadSelector persists the initial pin before publishing any selector.
+func (s *Service) ensureWorkloadSelector(ctx context.Context, b boxRecord) error {
+	if !profileCapabilities(b.Profile).WorkloadHotSwitch || !guestapi.ValidReleaseDigest(b.Box.HarnessRevision) {
+		return nil
+	}
+	var status workloadStatus
+	err := s.store.Write(ctx, func(tx *storeTx) error {
+		var err error
+		status, err = readRecord[workloadStatus](ctx, tx.tx, workloadStatusKind, b.Box.ID)
+		if errors.Is(err, sql.ErrNoRows) {
+			status = initialWorkload(b)
+			return tx.put(workloadStatusKind, b.Box.ID, b.ClientID, b.Box.ID, status)
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if err = publishWorkloadSelector(b, status.ActiveRevision); err != nil {
+		return fmt.Errorf("recover workload selector for %s: %w", b.Box.ID, err)
+	}
+	if status.State == "switching" || status.State == "rolling_back" {
+		status.State = "failed"
+		status.Error = &APIError{Code: "INTERRUPTED", Message: "Workload operation interrupted by Cellbox restart; active selector restored"}
+		return s.store.Write(ctx, func(tx *storeTx) error { return putWorkload(tx, b, status) })
+	}
+	return nil
+}
+
 func (s *Service) recoverWorkloads(ctx context.Context) error {
-	// The status records do not carry Box IDs, so fetch each owner from the row.
-	rows, err := s.store.db.QueryContext(ctx, "SELECT id FROM runtime_records WHERE kind=?", workloadStatusKind)
+	// Old retention versions could leave status and request records after deleting a Box.
+	if err := s.store.Write(ctx, func(tx *storeTx) error {
+		return tx.exec(`DELETE FROM runtime_records WHERE kind IN ('workload_status','workload_requests') AND box_id NOT IN (SELECT id FROM runtime_records WHERE kind='boxes')`)
+	}); err != nil {
+		return err
+	}
+	boxes, err := listRecords[boxRecord](ctx, s.store.db, "boxes", "")
 	if err != nil {
 		return err
 	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
-			break
-		}
-		ids = append(ids, id)
-	}
-	if err == nil {
-		err = rows.Err()
-	}
-	_ = rows.Close()
-	if err != nil {
-		return err
-	}
-	for _, id := range ids {
-		b, err := s.store.BoxRecord(id)
-		if err != nil {
-			return err
-		}
+	for _, b := range boxes {
 		if b.Box.Phase == "deleted" {
 			continue
 		}
-		status, err := loadWorkload(ctx, s.store.db, b)
-		if err != nil {
-			return err
-		}
-		if err = publishWorkloadSelector(b, status.ActiveRevision); err != nil {
-			return fmt.Errorf("recover workload selector for %s: %w", id, err)
-		}
-		if status.State == "switching" || status.State == "rolling_back" {
-			status.State = "failed"
-			status.Error = &APIError{Code: "INTERRUPTED", Message: "Workload operation interrupted by Cellbox restart; active selector restored"}
-			if err = s.store.Write(ctx, func(tx *storeTx) error { return putWorkload(tx, b, status) }); err != nil {
-				return err
+		if profileCapabilities(b.Profile).WorkloadHotSwitch && guestapi.ValidReleaseDigest(b.Box.HarnessRevision) {
+			if err = validateWorkloadAccess(b.Profile); err != nil {
+				return fmt.Errorf("recover profile %s workload host paths: %w", b.Profile.ID, err)
 			}
+		}
+		if err = s.ensureWorkloadSelector(ctx, b); err != nil {
+			return err
 		}
 	}
 	return nil

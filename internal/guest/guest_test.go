@@ -821,7 +821,7 @@ func TestPinnedHarnessIgnoresMutableWorkloadSelection(t *testing.T) {
 	}
 }
 
-func TestHotSwitchSelectorUsesPinUntilControlPlanePublishes(t *testing.T) {
+func TestHotSwitchSelectorIgnoresLegacyAndRequiresControlPlane(t *testing.T) {
 	root := t.TempDir()
 	pinned, active := strings.Repeat("a", 64), strings.Repeat("b", 64)
 	for _, revision := range []string{pinned, active} {
@@ -833,18 +833,32 @@ func TestHotSwitchSelectorUsesPinUntilControlPlanePublishes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	legacy := filepath.Join(root, "boxes")
+	selector := filepath.Join(root, "cellbox", "boxes")
+	if err := os.MkdirAll(legacy, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacy, "box-one"), []byte(active), 0644); err != nil {
+		t.Fatal(err)
+	}
 	s := &Server{boxID: "box-one", cfg: guestapi.Config{Command: []string{guestapi.Binary, "mounted-workload"}, HarnessRevision: pinned, WorkloadHotSwitch: true, Env: map[string]string{guestapi.WorkloadReleasesEnv: root}}}
-	_, revision, _, err := s.selectedWorkload()
+	if _, _, _, err := s.selectedWorkloadAt(selector); err == nil {
+		t.Fatal("missing control-plane selector accepted")
+	}
+	if err := os.MkdirAll(selector, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(selector, "box-one"), []byte(pinned), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, revision, _, err := s.selectedWorkloadAt(selector)
 	if err != nil || revision != pinned {
-		t.Fatalf("initial revision %q: %v", revision, err)
+		t.Fatalf("legacy selector changed active %q: %v", revision, err)
 	}
-	if err := os.Mkdir(filepath.Join(root, "boxes"), 0755); err != nil {
+	if err := os.WriteFile(filepath.Join(selector, "box-one"), []byte(active), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "boxes", "box-one"), []byte(active+"\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	_, revision, _, err = s.selectedWorkload()
+	_, revision, _, err = s.selectedWorkloadAt(selector)
 	if err != nil || revision != active || s.cfg.HarnessRevision != pinned {
 		t.Fatalf("selector revision %q: %v", revision, err)
 	}
