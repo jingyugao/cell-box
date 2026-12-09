@@ -19,6 +19,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -314,7 +315,8 @@ func main() {
 	}
 	assertSelected := func(want string) {
 		t.Helper()
-		if got := strings.TrimSpace(read(selection)); got != want {
+		got, err := guestapi.ParseWorkloadSelection(read(selection))
+		if err != nil || got.Revision != want {
 			t.Fatalf("selector %q, want %q", got, want)
 		}
 	}
@@ -382,6 +384,48 @@ func main() {
 		t.Fatalf("candidate ready marker still present: %v", err)
 	}
 
+	t.Run("Guest partition after candidate starts", func(t *testing.T) {
+		var offline atomic.Bool
+		f.service.http.Transport = workloadRoundTripper(func(req *http.Request) (*http.Response, error) {
+			if offline.Load() && strings.HasPrefix(req.URL.Path, guestapi.WorkloadSwitchPath) {
+				return nil, io.ErrUnexpectedEOF
+			}
+			res, err := transport.RoundTrip(req)
+			if err == nil && req.Method == http.MethodPut && req.URL.Path == guestapi.WorkloadSwitchPath {
+				offline.Store(true)
+				res.Body.Close()
+				return nil, io.ErrUnexpectedEOF
+			}
+			return res, err
+		})
+		got := put(gated, normal, "partition")
+		if got.State != "rolling_back" || got.ActiveRevision != gated || got.RollbackError != nil {
+			t.Fatalf("candidate outcome was published before Guest recovery: %+v", got)
+		}
+		candidatePID, _ := running("normal")
+		assertSelected(gated)
+		offline.Store(false)
+		for deadline := time.Now().Add(10 * time.Second); ; {
+			got = get("partition")
+			if got.State == "failed" {
+				assertRestored(got, gated, "interrupted before commit")
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("partition recovery did not complete: %+v", got)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if err := unix.Kill(candidatePID, 0); !errors.Is(err, unix.ESRCH) {
+			t.Fatalf("uncommitted candidate still runs: %v", err)
+		}
+		running("gated")
+	})
+	if t.Failed() {
+		return
+	}
+	f.reopen(t)
+
 	oldHooks := read("/etc/codex/hooks.json")
 	assertRestored(put(gated, timeout, "ready-timeout"), gated, "ready timed out")
 	afterTimeoutPID, secondReady := running("gated")
@@ -425,7 +469,7 @@ func main() {
 			}
 			res, err := transport.RoundTrip(req)
 			if err == nil && method == http.MethodPut && req.Method == method && req.URL.Path == guestapi.WorkloadSwitchPath {
-				// The real Guest has returned ready, but Cellbox has not recorded a commit.
+				// Lose the response before Cellbox records the Guest outcome.
 				current.cancel()
 				res.Body.Close()
 				return nil, context.Canceled
@@ -466,11 +510,13 @@ func main() {
 	committedPID, _ := running("normal")
 	// Simulate losing the selector publication after the SQLite decision.
 	// Recovery must reconstruct the new selector from the durable decision.
-	if err := f.service.publishWorkloadSelector(b, gated); err != nil {
+	if err := f.service.publishWorkloadSelector(b, guestapi.WorkloadSelection{Revision: gated, Generation: stored.ActiveGeneration}); err != nil {
 		t.Fatal(err)
 	}
 	f.reopen(t)
-	assertSelected(normal)
+	if published, err := guestapi.ParseWorkloadSelection(read(selection)); err != nil || published != stored.selection() {
+		t.Fatalf("recovered selector did not preserve the committed revision and generation: %+v, %v", published, err)
+	}
 	if got := get("after-commit"); got.State != "ready" || got.ActiveRevision != normal {
 		t.Fatalf("committed workload recovery: %+v", got)
 	}
@@ -479,32 +525,70 @@ func main() {
 	}
 	stopGuest()
 	startGuest()
-	if pid, _ := running("normal"); pid == committedPID {
-		t.Fatal("Guest restart did not start the committed release")
+	if pid, marker := running("normal"); pid == committedPID || marker == "" {
+		t.Fatal("Guest restart did not start the committed release with a ready path")
 	}
 	assertSelected(normal)
 
+	t.Run("commit wins over failed restart of old selection", func(t *testing.T) {
+		interrupt(normal, gated, "commit-over-old-failure", http.MethodPost)
+		if err := f.service.publishWorkloadSelector(b, guestapi.WorkloadSelection{Revision: normal}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile("/workspace/fail-normal", nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Remove("/workspace/fail-normal")
+		stopGuest()
+		startGuest()
+		pending, err := loadWorkload(t.Context(), f.service.store.db, b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		status, err := f.service.lookupGuestWorkload(t.Context(), b, pending.guestOperation(), time.Second)
+		if err != nil || status.RollbackError == "" {
+			t.Fatalf("expected the restarted Guest to fail restoring the old Supervisor: %+v, %v", status, err)
+		}
+		f.reopen(t)
+		if got := get("commit-over-old-failure"); got.State != "ready" || got.ActiveRevision != gated ||
+			got.PreviousRollbackError == nil || got.PreviousRollbackError.Message != status.RollbackError || got.RollbackError != nil {
+			t.Fatalf("the old rollback error blocked a durable commit: %+v", got)
+		}
+		running("gated")
+	})
+	if t.Failed() {
+		return
+	}
+	if got := put(gated, normal, "after-failed-old-restart"); got.State != "ready" {
+		t.Fatalf("recovered old rollback diagnostic blocked a new switch: %+v", got)
+	}
+
 	if got := put(normal, idle, "idle"); got.State != "ready" || got.ActiveRevision != idle {
 		t.Fatalf("idle candidate: %+v", got)
+	}
+	f.reopen(t)
+	if status := f.service.WorkloadHealth(t.Context(), b.Box.ID); !status.Idle || status.Switching {
+		t.Fatalf("committed idle state was lost on server restart: %+v", status)
 	}
 	assertSelected(idle)
 	if got := put(idle, normal, "from-idle"); got.State != "ready" || got.ActiveRevision != normal {
 		t.Fatalf("switch from idle: %+v", got)
 	}
+	if status := f.service.WorkloadHealth(t.Context(), b.Box.ID); status.Idle || status.Switching {
+		t.Fatalf("command workload inherited idle port expectations: %+v", status)
+	}
 	running("normal")
 	if err := os.WriteFile("/workspace/fail-normal", nil, 0644); err != nil {
 		t.Fatal(err)
 	}
-	failed := put(normal, exit, "rollback-failed")
+	interrupt(normal, exit, "rollback-failed", http.MethodPut)
+	f.reopen(t)
+	failed := get("rollback-failed")
 	if failed.State != "failed" || failed.ActiveRevision != normal || failed.Restored ||
 		failed.Error == nil || failed.RollbackError == nil ||
 		!strings.Contains(failed.Error.Message, "exited before readiness") ||
 		!strings.Contains(failed.RollbackError.Message, "exited before readiness") {
 		t.Fatalf("expected candidate and rollback errors: %+v, error=%v rollback=%v", failed, failed.Error, failed.RollbackError)
-	}
-	got := get("rollback-failed")
-	if !reflect.DeepEqual(failed, got) {
-		t.Fatalf("lost stored errors: %+v", got)
 	}
 	assertSelected(normal)
 	health, err := http.Get(guestURL + "/healthz")
@@ -516,6 +600,9 @@ func main() {
 		t.Fatalf("rollback failure reported healthy: %d", health.StatusCode)
 	}
 	f.reopen(t)
+	if got := get("rollback-failed"); !reflect.DeepEqual(failed, got) {
+		t.Fatalf("lost stored errors on another restart: %+v", got)
+	}
 	code, data = f.call(t, "PUT", path, testClientToken, "", map[string]string{"revision": gated, "expectedRevision": normal, "requestId": "blocked"})
 	wantStatus(t, code, http.StatusConflict, data)
 

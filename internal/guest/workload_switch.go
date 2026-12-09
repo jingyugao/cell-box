@@ -145,8 +145,9 @@ func (s *Server) switchWorkload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) runWorkloadSwitch(j *workloadJournal) error {
-	_, selected, _, err := s.selectedWorkload()
-	if err != nil || selected != j.ActiveRevision || !s.runningRevision(j.ActiveRevision) {
+	_, selection, _, err := s.resolveWorkloadSelection(workloadSelectorDir)
+	if err != nil || selection.Revision != j.ActiveRevision || selection.Generation >= j.Generation ||
+		!s.runningRevision(j.ActiveRevision) {
 		return s.failWorkload(j, errors.Join(errors.New("active workload is unavailable"), err), errors.New("could not verify the active workload"), false)
 	}
 	cfg, v2, err := s.prepareWorkloadRevision(j.Revision)
@@ -169,14 +170,14 @@ func (s *Server) runWorkloadSwitch(j *workloadJournal) error {
 		err = agents.ApplySettings("/", j.Settings, false)
 	}
 	if err != nil {
-		return s.rollbackWorkload(j, fmt.Errorf("prepare managed candidate configuration: %w", err))
+		return s.rollbackWorkload(j, fmt.Errorf("prepare managed candidate configuration: %w", err), selection)
 	}
 	if err := s.startHotWorkload(cfg, j.Revision, true); err != nil {
-		return s.rollbackWorkload(j, fmt.Errorf("start candidate: %w", err))
+		return s.rollbackWorkload(j, fmt.Errorf("start candidate: %w", err), selection)
 	}
-	j.State, j.PID = "ready", s.hotWorkloadPID()
+	j.State, j.PID, j.Idle = "ready", s.hotWorkloadPID(), len(cfg.Command) == 0
 	if err := saveWorkloadJournal(*j); err != nil {
-		return s.rollbackWorkload(j, fmt.Errorf("record candidate readiness: %w", err))
+		return s.rollbackWorkload(j, fmt.Errorf("record candidate readiness: %w", err), selection)
 	}
 	return nil
 }
@@ -209,16 +210,16 @@ func (s *Server) failWorkload(j *workloadJournal, cause, rollbackErr error, rest
 	return saveWorkloadJournal(*j)
 }
 
-func (s *Server) rollbackWorkload(j *workloadJournal, cause error) error {
+func (s *Server) rollbackWorkload(j *workloadJournal, cause error, selection guestapi.WorkloadSelection) error {
 	var restored bool
 	rollbackErr := s.stopHotWorkload()
 	if rollbackErr == nil {
 		rollbackErr = agents.ApplySettings("/", j.Settings, true)
 	}
 	if rollbackErr == nil {
-		cfg, v2, err := s.prepareWorkloadRevision(j.ActiveRevision)
+		cfg, _, err := s.prepareWorkloadRevision(j.ActiveRevision)
 		if err == nil {
-			err = s.startHotWorkload(cfg, j.ActiveRevision, v2)
+			err = s.startHotWorkload(cfg, j.ActiveRevision, s.selectionRequiresReady(selection, *j))
 		}
 		if err != nil {
 			rollbackErr = errors.Join(err, s.stopHotWorkload())
@@ -257,8 +258,10 @@ func (s *Server) reconcileWorkload(w http.ResponseWriter, r *http.Request) {
 	if req.Commit {
 		want = req.Revision
 	}
-	cfg, selected, v2, err := s.selectedWorkload()
-	if err != nil || selected != want {
+	cfg, selection, v2, err := s.resolveWorkloadSelection(workloadSelectorDir)
+	if err != nil || selection.Revision != want ||
+		req.Commit && selection.Generation != 0 && selection.Generation != req.Generation ||
+		!req.Commit && selection.Generation >= req.Generation {
 		http.Error(w, "reconciliation does not match the published selector", 409)
 		return
 	}
@@ -266,7 +269,7 @@ func (s *Server) reconcileWorkload(w http.ResponseWriter, r *http.Request) {
 		// Also fences a delayed PUT that never reached this Guest.
 		j = workloadJournal{WorkloadResult: guestapi.WorkloadResult{WorkloadSwitch: req.WorkloadSwitch}}
 	}
-	if j.RollbackError != "" {
+	if !req.Commit && j.RollbackError != "" {
 		writeJSON(w, http.StatusOK, j.WorkloadResult)
 		return
 	}
@@ -282,7 +285,7 @@ func (s *Server) reconcileWorkload(w http.ResponseWriter, r *http.Request) {
 	if req.Commit {
 		err = s.commitWorkload(&j, cfg, v2)
 	} else {
-		cause := errors.New("workload attempt interrupted before commit")
+		cause := interruptedWorkload(&j, "workload attempt interrupted before commit")
 		switch {
 		case j.State == "failed" && j.Settled && s.runningRevision(want):
 			// Preserve the original failure and rollback result.
@@ -291,10 +294,10 @@ func (s *Server) reconcileWorkload(w http.ResponseWriter, r *http.Request) {
 		case j.State == "":
 			// A fresh Guest has no before-image. Use normal activation for
 			// the published selection before fencing the interrupted PUT.
-			recoverErr := s.restartHotWorkload(cfg, want, v2)
+			recoverErr := s.restartHotWorkload(cfg, want, v2, s.selectionRequiresReady(selection, j))
 			err = s.failWorkload(&j, cause, recoverErr, recoverErr == nil)
 		default:
-			err = s.rollbackWorkload(&j, cause)
+			err = s.rollbackWorkload(&j, cause, selection)
 		}
 	}
 	if err != nil {
@@ -304,11 +307,24 @@ func (s *Server) reconcileWorkload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, j.WorkloadResult)
 }
 
+func interruptedWorkload(j *workloadJournal, message string) error {
+	if j.Error != "" {
+		return errors.New(j.Error)
+	}
+	j.Interrupted = true
+	return errors.New(message)
+}
+
 func (s *Server) commitWorkload(j *workloadJournal, cfg guestapi.Config, v2 bool) error {
 	// The selector is published only after the control plane has recorded a
 	// ready result. A restarted Guest may need to start that committed revision.
+	if !j.Committed && j.RollbackError != "" {
+		j.PreviousRollbackError = j.RollbackError
+	}
+	j.Committed, j.Interrupted, j.RollbackError = true, false, ""
+	j.Idle = len(cfg.Command) == 0
 	if j.State != "ready" || !s.runningRevision(j.Revision) {
-		if err := s.restartHotWorkload(cfg, j.Revision, v2); err != nil {
+		if err := s.restartHotWorkload(cfg, j.Revision, v2, true); err != nil {
 			return s.failWorkload(j, fmt.Errorf("recover committed candidate: %w", err),
 				errors.New("committed workload is unavailable"), false)
 		}
@@ -334,9 +350,9 @@ func (s *Server) activateHotWorkload() error {
 	s.workloadChanging = true
 	s.mu.Unlock()
 	defer s.setWorkloadChanging(false)
-	cfg, revision, v2, err := s.selectedWorkload()
+	cfg, selection, v2, err := s.resolveWorkloadSelection(workloadSelectorDir)
 	if err == nil {
-		err = s.recoverHotWorkload(cfg, revision, v2)
+		err = s.recoverHotWorkload(cfg, selection, v2)
 	}
 	if err != nil {
 		s.mu.Lock()
@@ -346,35 +362,44 @@ func (s *Server) activateHotWorkload() error {
 	return err
 }
 
-func (s *Server) recoverHotWorkload(cfg guestapi.Config, revision string, v2 bool) error {
+func (s *Server) recoverHotWorkload(cfg guestapi.Config, selection guestapi.WorkloadSelection, v2 bool) error {
 	j, err := readWorkloadJournal()
 	if err != nil {
 		return err
 	}
-	if j.RollbackError != "" {
-		return errors.New(j.RollbackError)
-	}
-	if j.Generation != 0 && !j.Settled {
-		if revision == j.ActiveRevision {
-			err := s.rollbackWorkload(&j, errors.New("Guest restarted before workload commit"))
-			if j.RollbackError != "" {
-				err = errors.Join(err, errors.New(j.RollbackError))
-			}
-			return err
-		}
-		if revision != j.Revision || j.State != "ready" {
-			return errors.New("published workload does not match pending Guest operation")
-		}
+	revision := selection.Revision
+	if j.Generation != 0 && revision == j.Revision &&
+		(selection.Generation == j.Generation || selection.Generation == 0 && revision != j.ActiveRevision) {
 		err := s.commitWorkload(&j, cfg, v2)
 		if j.RollbackError != "" {
 			err = errors.Join(err, errors.New(j.RollbackError))
 		}
 		return err
 	}
-	if err := s.prepareAndStartHotWorkload(cfg, revision, v2); err != nil {
+	if j.RollbackError != "" {
+		return errors.New(j.RollbackError)
+	}
+	if j.Generation != 0 && !j.Settled {
+		if revision != j.ActiveRevision || selection.Generation >= j.Generation {
+			return errors.New("published workload does not match pending Guest operation")
+		}
+		err := s.rollbackWorkload(&j, interruptedWorkload(&j, "Guest restarted before workload commit"), selection)
+		if j.RollbackError != "" {
+			err = errors.Join(err, errors.New(j.RollbackError))
+		}
+		return err
+	}
+	if err := s.prepareAndStartHotWorkload(cfg, revision, v2, s.selectionRequiresReady(selection, j)); err != nil {
 		return errors.Join(err, s.stopHotWorkload())
 	}
 	return nil
+}
+
+func (s *Server) selectionRequiresReady(selection guestapi.WorkloadSelection, j workloadJournal) bool {
+	// The initial pin uses the existing activation contract. Older selectors
+	// without a generation may still refer to a previously committed workload.
+	return selection.Generation > 0 || selection.Revision != s.cfg.HarnessRevision ||
+		j.Settled && j.State == "ready" && j.Revision == selection.Revision
 }
 
 func (s *Server) restoreWorkloadHandoff(pid int) {
@@ -399,18 +424,21 @@ func (s *Server) restoreWorkloadHandoff(pid int) {
 	}
 }
 
-func (s *Server) restartHotWorkload(cfg guestapi.Config, revision string, v2 bool) error {
+func (s *Server) restartHotWorkload(cfg guestapi.Config, revision string, v2, ready bool) error {
 	if err := s.stopHotWorkload(); err != nil {
 		return err
 	}
-	if err := s.prepareAndStartHotWorkload(cfg, revision, v2); err != nil {
+	if err := s.prepareAndStartHotWorkload(cfg, revision, v2, ready); err != nil {
 		return errors.Join(err, s.stopHotWorkload())
 	}
 	return nil
 }
 
-func (s *Server) prepareAndStartHotWorkload(cfg guestapi.Config, revision string, v2 bool) error {
-	if v2 {
+func (s *Server) prepareAndStartHotWorkload(cfg guestapi.Config, revision string, v2, ready bool) error {
+	if ready {
+		if !v2 {
+			return errors.New("committed workload must use a v1alpha2 manifest")
+		}
 		changes, err := planWorkloadSettings(cfg, revision)
 		if err != nil {
 			return err
@@ -420,7 +448,14 @@ func (s *Server) prepareAndStartHotWorkload(cfg guestapi.Config, revision string
 		}
 		return s.startHotWorkload(cfg, revision, true)
 	}
-	// Cold legacy activation retains image-owned setup and the launch contract.
+	// Initial activation retains image-owned setup and the old launch contract.
+	if v2 && len(cfg.Command) == 0 {
+		if err := setupSelectedRelease(s.self, cfg, filepath.Join(cfg.Env[guestapi.WorkloadReleasesEnv], "versions", revision)); err != nil {
+			return err
+		}
+		s.setHotProcess(nil, revision)
+		return nil
+	}
 	p, err := s.launch(cfg)
 	if err == nil {
 		s.setHotProcess(p, revision)

@@ -49,7 +49,7 @@ components:
       required: [desiredRevision, activeRevision, previousRevision, state, requestId, error]
       properties:
         desiredRevision: {type: string, description: Requested revision, or the initial pin before any request.}
-        activeRevision: {type: string, description: Committed active selector; initially the template pin.}
+        activeRevision: {type: string, description: Active selection published after Guest reconciliation. Initially the template pin.}
         previousRevision: {type: string}
         state: {type: string, enum: [idle, switching, ready, rolling_back, failed]}
         requestId: {type: string}
@@ -63,7 +63,14 @@ components:
         restored: {type: boolean, description: The failed attempt restored the managed configuration and verified the previous workload.}
         rollbackError:
           type: object
-          description: Recovery failed or could not be verified. Further switches are denied while this condition persists.
+          description: The Guest reported a recovery failure. Further switches are denied while this condition persists.
+          required: [code, message]
+          properties:
+            code: {type: string}
+            message: {type: string}
+        previousRollbackError:
+          type: object
+          description: Diagnostic from a failed restart of the previous revision before recovery of an already committed candidate.
           required: [code, message]
           properties:
             code: {type: string}
@@ -1603,11 +1610,12 @@ paths:
     get:
       operationId: getBoxWorkload
       description: >-
-        Read persisted control-plane status. activeRevision is initially the template pin and thereafter the committed active revision.
+        Read persisted control-plane status. activeRevision is initially the template pin and is updated after Guest reconciliation.
         idle records the initial selection. switching and rolling_back are nonterminal.
         ready means the Guest confirmed the candidate and Cellbox published the selection.
         failed includes the operation error. restored confirms rollback to the previous workload.
         rollbackError gives the additional recovery failure and blocks further switches.
+        Communication failures leave the request nonterminal while Cellbox retries Guest reconciliation.
         Query with requestId after a canceled request, timeout or lost response, and poll until terminal.
         A 404 means no durable intent was found at the time of the query.
       parameters:
@@ -1632,10 +1640,14 @@ paths:
         The Guest preflights the explicit v1alpha2 candidate before stopping the old Supervisor.
         The handoff can interrupt service. A candidate with cmd must create the file pointed to by CELLBOX_WORKLOAD_READY_FILE
         within the readiness deadline. The Guest allocates a fresh path for every launch. An idle candidate is ready after its
-        managed settings are installed. Listening ports alone do not prove candidate readiness.
+        managed settings are installed. Running health checks for a committed idle workload wait for the Guest
+        management port. Listening ports alone do not prove candidate readiness.
+        Initial pin activation retains the existing setup and launch contract. A revision committed by this protocol uses the
+        ready-file contract on subsequent starts.
         A failed candidate is stopped, managed settings are restored, and the previous workload is restarted and verified.
         A lost response or client cancellation can leave the outcome unknown to the caller. Use GET with requestId.
-        On Cellbox restart, an uncommitted attempt is reconciled to the previous selection. A durable commit recovers the new selection.
+        An unconfirmed attempt is reconciled to the previous selection unless Cellbox recorded a durable commit.
+        Once recorded, the commit is used for reconciliation across communication failures and restarts.
       parameters:
       - {in: path, name: id, required: true, schema: {type: string}}
       requestBody:

@@ -27,48 +27,57 @@ func mountedWorkload(cfg guestapi.Config) bool {
 // The control plane owns both the per-Box selection and the immutable executables.
 // A release-native profile can boot directly from the published default.
 func (s *Server) selectedWorkload() (guestapi.Config, string, bool, error) {
-	return s.selectedWorkloadAt(filepath.Join(api.WorkloadSelectorMountPath, "boxes"))
+	return s.selectedWorkloadAt(workloadSelectorDir)
 }
 
+const workloadSelectorDir = api.WorkloadSelectorMountPath + "/boxes"
+
 func (s *Server) selectedWorkloadAt(selectorDir string) (guestapi.Config, string, bool, error) {
+	cfg, selection, v2, err := s.resolveWorkloadSelection(selectorDir)
+	return cfg, selection.Revision, v2, err
+}
+
+func (s *Server) resolveWorkloadSelection(selectorDir string) (guestapi.Config, guestapi.WorkloadSelection, bool, error) {
 	cfg := s.cfg
 	s.identityMu.Lock()
 	id := s.boxID
 	s.identityMu.Unlock()
 	root := cfg.Env[guestapi.WorkloadReleasesEnv]
+	var selection guestapi.WorkloadSelection
 	if root == "" || id == "" {
-		return cfg, "", false, nil
+		return cfg, selection, false, nil
 	}
 	if !boxIDPattern.MatchString(id) {
-		return cfg, "", false, errors.New("invalid workload Box ID")
+		return cfg, selection, false, errors.New("invalid workload Box ID")
 	}
-	revision := cfg.HarnessRevision
+	selection.Revision = cfg.HarnessRevision
 	if cfg.WorkloadHotSwitch {
 		b, err := os.ReadFile(filepath.Join(selectorDir, id))
 		if err != nil {
-			return cfg, "", false, fmt.Errorf("Cellbox workload selector unavailable: %w", err)
+			return cfg, selection, false, fmt.Errorf("Cellbox workload selector unavailable: %w", err)
 		}
-		revision = strings.TrimSpace(string(b))
-	} else if revision == "" {
+		selection, err = guestapi.ParseWorkloadSelection(string(b))
+		if err != nil {
+			return cfg, selection, false, err
+		}
+	} else if selection.Revision == "" {
 		b, err := os.ReadFile(filepath.Join(root, "boxes", id))
 		if errors.Is(err, os.ErrNotExist) && cfg.Env[guestapi.ReleaseToolsEnv] != "" {
 			b, err = os.ReadFile(filepath.Join(root, "current"))
 		}
 		if errors.Is(err, os.ErrNotExist) {
 			if mountedWorkload(cfg) {
-				return cfg, "", false, errors.New("no mounted workload has been published")
+				return cfg, selection, false, errors.New("no mounted workload has been published")
 			}
-			return cfg, "", false, nil
+			return cfg, selection, false, nil
 		}
 		if err != nil {
-			return cfg, "", false, err
+			return cfg, selection, false, err
 		}
-		revision = strings.TrimSpace(string(b))
+		selection.Revision = strings.TrimSpace(string(b))
 	}
-	if !guestapi.ValidReleaseDigest(revision) {
-		return cfg, "", false, errors.New("invalid workload revision")
-	}
-	return s.workloadRevision(revision)
+	cfg, _, v2, err := s.workloadRevision(selection.Revision)
+	return cfg, selection, v2, err
 }
 
 // workloadRevision resolves a specific immutable release without consulting or
@@ -235,7 +244,8 @@ func (s *Server) updateWorkload(w http.ResponseWriter, r *http.Request) {
 
 // The revision-only request may reuse or restart the published selection.
 func (s *Server) refreshHotWorkload(w http.ResponseWriter, want string) {
-	cfg, revision, v2, err := s.selectedWorkload()
+	cfg, selection, v2, err := s.resolveWorkloadSelection(workloadSelectorDir)
+	revision := selection.Revision
 	if err != nil || want != revision {
 		http.Error(w, "requested workload is not available", 422)
 		return
@@ -259,7 +269,7 @@ func (s *Server) refreshHotWorkload(w http.ResponseWriter, want string) {
 		}
 		s.setWorkloadChanging(true)
 		defer s.setWorkloadChanging(false)
-		if err := s.restartHotWorkload(cfg, revision, v2); err != nil {
+		if err := s.restartHotWorkload(cfg, revision, v2, s.selectionRequiresReady(selection, j)); err != nil {
 			s.mu.Lock()
 			s.workloadFailed = true
 			s.mu.Unlock()

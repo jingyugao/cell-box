@@ -122,7 +122,7 @@ func (o nodeOptions) validate(config service.Config) error {
 // newRuntime wires the same client, event source and desired-config reader into both sides.
 // The manager has no separate leader election: the process lease already fences
 // HTTP handlers, recovery workers, lifecycle work and warm pool maintenance.
-func newRuntime(kube *rest.Config, options nodeOptions, readDesired func(context.Context) ([]warmtemplates.Template, string, error), workloadSwitching func(context.Context, string) bool) (*resumable.Provider, manager.Manager, *node.Backend, error) {
+func newRuntime(kube *rest.Config, options nodeOptions, readDesired func(context.Context) ([]warmtemplates.Template, string, error), workloadHealth func(context.Context, string) boxprovider.WorkloadHealth) (*resumable.Provider, manager.Manager, *node.Backend, error) {
 	p, err := resumable.NewForConfig(kube)
 	if err != nil {
 		return nil, nil, nil, errors.New("cannot initialize Kubernetes provider")
@@ -192,7 +192,7 @@ func newRuntime(kube *rest.Config, options nodeOptions, readDesired func(context
 	if err = mgr.Add(&runtimecontrol.Synchronizer{Client: local}); err != nil {
 		return nil, nil, nil, err
 	}
-	if err = mgr.Add(&controller.HealthChecker{Reconciler: r, Namespace: options.Namespace, WorkloadSwitching: workloadSwitching}); err != nil {
+	if err = mgr.Add(&controller.HealthChecker{Reconciler: r, Namespace: options.Namespace, WorkloadHealth: workloadHealth}); err != nil {
 		return nil, nil, nil, err
 	}
 	r.WarmPool = &controller.WarmPool{Reconciler: r, Namespace: options.Namespace, Size: options.WarmPoolSize, ReadDesired: readDesired, PublishObservation: p.SetWarmSnapshot}
@@ -234,8 +234,11 @@ func serveUnified(parent context.Context, config service.Config, dockerBinary st
 			}
 			records, _, err := resumable.BuildWarmTemplates(options.Namespace, desired)
 			return records, service.WarmDesiredHash(desired), err
-		}, func(ctx context.Context, id string) bool {
-			return app != nil && app.WorkloadSwitching(ctx, id)
+		}, func(ctx context.Context, id string) boxprovider.WorkloadHealth {
+			if app == nil {
+				return boxprovider.WorkloadHealth{}
+			}
+			return app.WorkloadHealth(ctx, id)
 		})
 		if err != nil {
 			return err

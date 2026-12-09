@@ -8,6 +8,8 @@ import (
 	"time"
 
 	api "github.com/jingyugao/cell-box/api/v1alpha1"
+	"github.com/jingyugao/cell-box/internal/boxprovider"
+	"github.com/jingyugao/cell-box/internal/guestapi"
 	"github.com/jingyugao/cell-box/internal/node"
 	"github.com/jingyugao/cell-box/internal/runtimecontrol"
 	core "k8s.io/api/core/v1"
@@ -26,9 +28,9 @@ type healthRuntime interface {
 // low-latency resume waiter. Failures and missed LISTEN events converge through
 // the same controller and locally committed status feed.
 type HealthChecker struct {
-	Reconciler        *Reconciler
-	Namespace         string
-	WorkloadSwitching func(context.Context, string) bool
+	Reconciler     *Reconciler
+	Namespace      string
+	WorkloadHealth func(context.Context, string) boxprovider.WorkloadHealth
 }
 
 type healthFailure struct {
@@ -40,6 +42,7 @@ const maxConcurrentHealthChecks = 8
 
 type healthResult struct {
 	resource *api.ResumablePod
+	workload boxprovider.WorkloadHealth
 	err      error
 }
 
@@ -129,13 +132,28 @@ func (h *HealthChecker) checkResource(ctx context.Context, backend healthRuntime
 	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	p, err := r.pod(checkCtx, w)
+	workload := h.runningWorkload(checkCtx, w)
 	if err == nil && p != nil {
-		err = backend.CheckHealth(checkCtx, w, p)
+		probe := w
+		if workload.Idle {
+			// A committed idle workload has only the Guest listener. Keep
+			// the caller's resume ports for the next command workload.
+			probe = w.DeepCopy()
+			probe.Spec.WaitPorts = []int{guestapi.Port}
+		}
+		err = backend.CheckHealth(checkCtx, probe, p)
 	}
 	if err == nil && p == nil {
 		err = node.ErrPortsNotListening
 	}
-	return healthResult{resource: w, err: err}
+	return healthResult{resource: w, workload: workload, err: err}
+}
+
+func (h *HealthChecker) runningWorkload(ctx context.Context, w *api.ResumablePod) boxprovider.WorkloadHealth {
+	if w.Status.Phase == "Running" && w.Spec.WorkloadHotSwitch && h.WorkloadHealth != nil {
+		return h.WorkloadHealth(ctx, w.Labels[api.BoxIDLabel])
+	}
+	return boxprovider.WorkloadHealth{}
 }
 
 func (h *HealthChecker) recordHealthResult(ctx context.Context, local *runtimecontrol.Client, failures map[types.NamespacedName]healthFailure, result healthResult) {
@@ -154,10 +172,12 @@ func (h *HealthChecker) recordHealthResult(ctx context.Context, local *runtimeco
 		}
 		return
 	}
-	if errors.Is(err, node.ErrPortsNotListening) && w.Status.Phase == "Running" &&
-		w.Spec.WorkloadHotSwitch && h.WorkloadSwitching != nil && h.WorkloadSwitching(ctx, w.Labels[api.BoxIDLabel]) {
-		delete(failures, key)
-		return
+	if errors.Is(err, node.ErrPortsNotListening) {
+		current := h.runningWorkload(ctx, w)
+		if current.Switching || current != result.workload {
+			delete(failures, key)
+			return
+		}
 	}
 	if w.Status.Phase == "Restoring" && !startupExpired && !errors.Is(err, node.ErrExecutionLost) {
 		// Startup grace is not part of the consecutive failure count. In
@@ -177,7 +197,7 @@ func (h *HealthChecker) recordHealthResult(ctx context.Context, local *runtimeco
 		}
 		err = fmt.Errorf("startup timeout: cannot confirm listening ports: %w", err)
 	}
-	identity := fmt.Sprintf("%s/%s/%d/%s/%s", w.UID, w.Spec.TransitionID, w.Status.Cycle, w.Status.PodUID, w.Status.Phase)
+	identity := fmt.Sprintf("%s/%s/%d/%s/%s/%d", w.UID, w.Spec.TransitionID, w.Status.Cycle, w.Status.PodUID, w.Status.Phase, result.workload.Generation)
 	previous := failures[key]
 	if previous.execution != identity {
 		previous = healthFailure{execution: identity}

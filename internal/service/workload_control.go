@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jingyugao/cell-box/internal/boxprovider"
 	"github.com/jingyugao/cell-box/internal/guestapi"
 	"golang.org/x/sys/unix"
 )
@@ -24,21 +25,38 @@ const workloadStatusKind = "workload_status"
 const workloadRequestKind = "workload_requests"
 
 type workloadStatus struct {
-	DesiredRevision  string    `json:"desiredRevision"`
-	ActiveRevision   string    `json:"activeRevision"`
-	PreviousRevision string    `json:"previousRevision"`
-	State            string    `json:"state"`
-	RequestID        string    `json:"requestId"`
-	Error            *APIError `json:"error"`
-	RollbackError    *APIError `json:"rollbackError,omitempty"`
-	Restored         bool      `json:"restored,omitempty"`
-	Generation       int64     `json:"generation,omitempty"`
-	CommitPending    bool      `json:"commitPending,omitempty"`
+	DesiredRevision       string    `json:"desiredRevision"`
+	ActiveRevision        string    `json:"activeRevision"`
+	PreviousRevision      string    `json:"previousRevision"`
+	State                 string    `json:"state"`
+	RequestID             string    `json:"requestId"`
+	Error                 *APIError `json:"error"`
+	RollbackError         *APIError `json:"rollbackError,omitempty"`
+	PreviousRollbackError *APIError `json:"previousRollbackError,omitempty"`
+	Restored              bool      `json:"restored,omitempty"`
+	Generation            int64     `json:"generation,omitempty"`
+	ActiveGeneration      int64     `json:"activeGeneration,omitempty"`
+	ActiveIdle            bool      `json:"activeIdle,omitempty"`
+	CommitPending         bool      `json:"commitPending,omitempty"`
+	RetryReconcile        bool      `json:"retryReconcile,omitempty"`
 }
 
 func (status workloadStatus) response() workloadStatus {
-	status.Generation, status.CommitPending = 0, false
+	status.Generation, status.ActiveGeneration, status.ActiveIdle = 0, 0, false
+	status.CommitPending, status.RetryReconcile = false, false
 	return status
+}
+
+func (status workloadStatus) selection() guestapi.WorkloadSelection {
+	if status.CommitPending {
+		return guestapi.WorkloadSelection{Revision: status.DesiredRevision, Generation: status.Generation}
+	}
+	generation := status.ActiveGeneration
+	if generation == 0 && status.State == "ready" {
+		// Older ready records already had the operation generation.
+		generation = status.Generation
+	}
+	return guestapi.WorkloadSelection{Revision: status.ActiveRevision, Generation: generation}
 }
 
 func (status workloadStatus) guestOperation() guestapi.WorkloadSwitch {
@@ -56,11 +74,15 @@ func (status workloadStatus) blocksSwitch() bool {
 	return status.inProgress() || status.CommitPending || status.RollbackError != nil
 }
 
-// WorkloadSwitching lets the controller distinguish the intentional port
-// interruption from an execution that lost its listener unexpectedly.
-func (s *Service) WorkloadSwitching(ctx context.Context, id string) bool {
+// WorkloadHealth supplies the durable workload state for running port checks.
+func (s *Service) WorkloadHealth(ctx context.Context, id string) boxprovider.WorkloadHealth {
 	status, err := readRecord[workloadStatus](ctx, s.store.db, workloadStatusKind, id)
-	return err == nil && status.inProgress()
+	if err != nil {
+		return boxprovider.WorkloadHealth{}
+	}
+	return boxprovider.WorkloadHealth{
+		Generation: status.Generation, Switching: status.inProgress() || status.CommitPending, Idle: status.ActiveIdle,
+	}
 }
 
 func initialWorkload(b boxRecord) workloadStatus {
@@ -185,6 +207,7 @@ func (s *Service) admitWorkloadSwitch(r *http.Request, revision, expected, reque
 		status = workloadStatus{
 			ActiveRevision: expected, PreviousRevision: expected, DesiredRevision: revision,
 			State: "switching", RequestID: requestID, Generation: status.Generation + 1,
+			ActiveGeneration: status.selection().Generation, ActiveIdle: status.ActiveIdle,
 		}
 		return putWorkload(tx, b, status)
 	})
@@ -245,7 +268,7 @@ func (s *Service) saveWorkload(ctx context.Context, b boxRecord, status workload
 }
 
 func (s *Service) runWorkloadSwitch(ctx context.Context, b boxRecord, status workloadStatus) (workloadStatus, error) {
-	if err := s.publishWorkloadSelector(b, status.ActiveRevision); err != nil {
+	if err := s.publishWorkloadSelector(b, status.selection()); err != nil {
 		status.State = "failed"
 		status.Error = &APIError{Code: "SELECTOR_WRITE_FAILED", Message: err.Error()}
 		return status, s.saveWorkload(ctx, b, status)
@@ -291,7 +314,7 @@ func (s *Service) runWorkloadSwitch(ctx context.Context, b boxRecord, status wor
 
 func guestWorkloadFailure(status workloadStatus, result guestapi.WorkloadResult) workloadStatus {
 	status.State, status.Restored = "failed", result.Restored
-	if status.Error == nil || status.Error.Code == "GUEST_OUTCOME_UNKNOWN" && result.Error != "" {
+	if result.Error != "" && (status.Error == nil || status.Error.Code != "INTERRUPTED" || !result.Interrupted) {
 		status.Error = &APIError{Code: "WORKLOAD_SWITCH_FAILED", Message: result.Error}
 	}
 	if result.RollbackError != "" {
@@ -300,56 +323,79 @@ func guestWorkloadFailure(status workloadStatus, result guestapi.WorkloadResult)
 	return status
 }
 
+func confirmsWorkloadDecision(result guestapi.WorkloadResult, commit bool) bool {
+	if !result.Settled {
+		return false
+	}
+	if commit && result.State == "ready" {
+		return result.Error == "" && result.RollbackError == ""
+	}
+	return result.State == "failed" && result.Error != "" && result.Committed == commit &&
+		(!commit || result.RollbackError != "")
+}
+
 func (s *Service) settleWorkload(ctx context.Context, b boxRecord, status workloadStatus) (workloadStatus, error) {
 	op := status.guestOperation()
-	want := status.ActiveRevision
-	if status.CommitPending {
-		want = status.DesiredRevision
-		if err := s.publishWorkloadSelector(b, want); err != nil {
-			// Retain the durable commit decision so startup can retry publication.
-			status.State = "failed"
+	status.RollbackError = nil
+	commit := status.CommitPending
+	if commit {
+		status.State = "switching"
+		if err := s.publishWorkloadSelector(b, status.selection()); err != nil {
+			status.RetryReconcile = true
 			status.Error = &APIError{Code: "SELECTOR_WRITE_FAILED", Message: err.Error()}
-			status.RollbackError = &APIError{Code: "WORKLOAD_RECOVERY_FAILED", Message: err.Error()}
 			return status, s.saveWorkload(ctx, b, status)
 		}
+	} else {
+		status.State = "rolling_back"
 	}
 	// GET is harmless and binds a restarted Guest to the current execution.
-	_, _ = s.lookupGuestWorkload(ctx, b, op, 12*time.Second)
-	request := guestapi.WorkloadReconcile{WorkloadSwitch: op, Commit: status.CommitPending}
-	reconcile, cancel := context.WithTimeout(ctx, 34*time.Second)
-	result, err := s.guestWorkload(reconcile, b, http.MethodPost, guestapi.WorkloadSwitchPath+"/reconcile", request, op)
-	cancel()
+	result, err := s.lookupGuestWorkload(ctx, b, op, 12*time.Second)
+	if err == nil || errors.Is(err, errGuestWorkloadNotFound) {
+		request := guestapi.WorkloadReconcile{WorkloadSwitch: op, Commit: commit}
+		reconcile, cancel := context.WithTimeout(ctx, 34*time.Second)
+		result, err = s.guestWorkload(reconcile, b, http.MethodPost, guestapi.WorkloadSwitchPath+"/reconcile", request, op)
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			// The reconciliation response may have been lost. Accept only a
+			// journal result that confirms the same durable decision.
+			got, checkErr := s.lookupGuestWorkload(ctx, b, op, 3*time.Second)
+			if checkErr == nil && confirmsWorkloadDecision(got, commit) {
+				result, err = got, nil
+			}
+		}
+	}
 	if ctx.Err() != nil {
 		return status, ctx.Err()
 	}
-	if err != nil {
-		// Reconciliation responses can also be lost. Query the settled result
-		// before declaring recovery unverified.
-		got, checkErr := s.lookupGuestWorkload(ctx, b, op, 3*time.Second)
-		if checkErr == nil && got.Settled {
-			result, err = got, nil
-		}
-	}
-	commit := status.CommitPending
-	status.ActiveRevision, status.CommitPending, status.RollbackError = want, false, nil
-	switch {
-	case err != nil || !result.Settled || result.State != "ready" && result.State != "failed" ||
-		(!commit && result.State != "failed") || (commit && result.State == "failed" && result.RollbackError == ""):
+	if err != nil || !confirmsWorkloadDecision(result, commit) {
 		message := "Guest did not confirm the selected workload after reconciliation"
 		if err != nil {
 			message = err.Error()
 		}
-		status = guestWorkloadFailure(status, guestapi.WorkloadResult{Error: "Workload commit was interrupted", RollbackError: message})
-	case result.State == "failed":
+		status.RetryReconcile = true
+		if status.Error == nil || commit || status.Error.Code == "GUEST_OUTCOME_UNKNOWN" {
+			status.Error = &APIError{Code: "GUEST_OUTCOME_UNKNOWN", Message: message}
+		}
+		return status, s.saveWorkload(ctx, b, status)
+	}
+	if commit {
+		status.ActiveRevision, status.ActiveGeneration, status.ActiveIdle = status.DesiredRevision, status.Generation, result.Idle
+		status.Error = nil
+	}
+	status.CommitPending, status.RetryReconcile = false, false
+	if result.PreviousRollbackError != "" {
+		status.PreviousRollbackError = &APIError{Code: "WORKLOAD_RECOVERY_FAILED", Message: result.PreviousRollbackError}
+	}
+	if result.State == "failed" {
 		status = guestWorkloadFailure(status, result)
-	default:
+	} else {
 		status.State, status.Error = "ready", nil
 	}
 	return status, s.saveWorkload(ctx, b, status)
 }
 
-func (s *Service) publishWorkloadSelector(b boxRecord, revision string) error {
-	if !validName.MatchString(b.Box.ID) || !guestapi.ValidReleaseDigest(revision) {
+func (s *Service) publishWorkloadSelector(b boxRecord, selection guestapi.WorkloadSelection) error {
+	if !validName.MatchString(b.Box.ID) || !guestapi.ValidReleaseDigest(selection.Revision) || selection.Generation < 0 {
 		return errors.New("invalid selector")
 	}
 	if err := validateSelectorIsolation(s.config, b.Profile); err != nil {
@@ -384,7 +430,7 @@ func (s *Service) publishWorkloadSelector(b boxRecord, revision string) error {
 	defer unix.Unlinkat(fd, name, 0)
 	f := os.NewFile(uintptr(tmpFD), name)
 	if err = f.Chmod(0644); err == nil {
-		_, err = f.WriteString(revision + "\n")
+		_, err = f.WriteString(selection.String())
 	}
 	if err == nil {
 		err = f.Sync()
@@ -471,11 +517,7 @@ func (s *Service) ensureWorkloadSelector(ctx context.Context, b boxRecord) error
 	if err != nil {
 		return err
 	}
-	revision := status.ActiveRevision
-	if status.CommitPending {
-		revision = status.DesiredRevision
-	}
-	if err = s.publishWorkloadSelector(b, revision); err != nil {
+	if err = s.publishWorkloadSelector(b, status.selection()); err != nil {
 		return fmt.Errorf("recover workload selector for %s: %w", b.Box.ID, err)
 	}
 	return nil
@@ -534,4 +576,53 @@ func (s *Service) recoverWorkloads(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (s *Service) startWorkloadReconciliation() {
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-ticker.C:
+				s.retryWorkloadReconciliation(s.ctx)
+			}
+		}
+	}()
+}
+
+func (s *Service) retryWorkloadReconciliation(ctx context.Context) {
+	boxes, err := listRecords[boxRecord](ctx, s.store.db, "boxes", `AND id IN (
+		SELECT box_id FROM runtime_records WHERE kind = ? AND json_extract(record, '$.retryReconcile') = 1
+	)`, workloadStatusKind)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Error("cannot list pending workload reconciliations", "error", err)
+		}
+		return
+	}
+	for _, record := range boxes {
+		if ctx.Err() != nil {
+			return
+		}
+		if record.Box.Phase == "deleted" {
+			continue
+		}
+		b, release, err := s.beginIOWithPolicy(record.ClientID, record.Box.ID, true)
+		if err != nil {
+			continue
+		}
+		status, err := loadWorkload(ctx, s.store.db, b)
+		if err == nil && status.RetryReconcile {
+			_, err = s.settleWorkload(ctx, b, status)
+		}
+		release()
+		if err != nil && ctx.Err() == nil {
+			slog.Error("cannot reconcile pending workload", "box", b.Box.ID, "error", err)
+		}
+	}
 }

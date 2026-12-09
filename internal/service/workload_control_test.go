@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +20,122 @@ import (
 	"github.com/jingyugao/cell-box/internal/boxprovider"
 	"github.com/jingyugao/cell-box/internal/guestapi"
 )
+
+func TestWorkloadRetriesUnknownGuestReconciliation(t *testing.T) {
+	for _, commit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("commit=%t", commit), func(t *testing.T) {
+			f, b, active, target := workloadFixture(t)
+			var puts atomic.Int32
+			var offline atomic.Bool
+			var recoveries atomic.Int32
+			guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				op := guestapi.WorkloadSwitch{RequestID: "unknown", Generation: 1, Revision: target, ActiveRevision: active}
+				switch {
+				case r.Method == http.MethodPut && r.URL.Path == guestapi.WorkloadSwitchPath:
+					puts.Add(1)
+					offline.Store(true)
+					if !commit {
+						http.Error(w, "lost PUT response", http.StatusBadGateway)
+						return
+					}
+					writeJSON(w, http.StatusOK, guestapi.WorkloadResult{WorkloadSwitch: op, State: "ready"})
+				case offline.Load():
+					http.Error(w, "Guest unreachable", http.StatusBadGateway)
+				case r.Method == http.MethodPost && r.URL.Path == guestapi.WorkloadSwitchPath+"/reconcile":
+					var reconcile guestapi.WorkloadReconcile
+					if err := json.NewDecoder(r.Body).Decode(&reconcile); err != nil || reconcile.Commit != commit {
+						t.Errorf("wrong reconciliation decision: %+v, %v", reconcile, err)
+						http.Error(w, "wrong decision", http.StatusBadRequest)
+						return
+					}
+					recoveries.Add(1)
+					result := guestapi.WorkloadResult{WorkloadSwitch: op, State: "ready", Settled: true}
+					if !commit {
+						result.State, result.Error, result.Restored = "failed", "workload attempt interrupted before commit", true
+					}
+					writeJSON(w, http.StatusOK, result)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer guest.Close()
+			f.provider.mu.Lock()
+			f.provider.guestURL = guest.URL
+			f.provider.mu.Unlock()
+			path := "/v1/boxes/" + b.Box.ID + "/workload"
+			request := map[string]string{"revision": target, "expectedRevision": active, "requestId": "unknown"}
+			code, body := f.call(t, http.MethodPut, path, testClientToken, "", request)
+			wantStatus(t, code, http.StatusAccepted, body)
+			assertPending := func(status workloadStatus) {
+				t.Helper()
+				if !status.inProgress() || status.ActiveRevision != active || status.RollbackError != nil {
+					t.Fatalf("unconfirmed operation is no longer pending: %+v", status)
+				}
+				stored, err := loadWorkload(t.Context(), f.service.store.db, b)
+				if err != nil || stored.CommitPending != commit {
+					t.Fatalf("lost commit decision: %+v, %v", stored, err)
+				}
+			}
+			assertPending(decodeResponse[workloadStatus](t, body))
+			f.reopen(t)
+			code, body = f.call(t, http.MethodPut, path, testClientToken, "", request)
+			wantStatus(t, code, http.StatusOK, body)
+			assertPending(decodeResponse[workloadStatus](t, body))
+			request["requestId"] = "another"
+			code, body = f.call(t, http.MethodPut, path, testClientToken, "", request)
+			wantStatus(t, code, http.StatusConflict, body)
+			offline.Store(false)
+			for deadline := time.Now().Add(12 * time.Second); ; {
+				code, body = f.call(t, http.MethodGet, path+"?requestId=unknown", testClientToken, "", nil)
+				wantStatus(t, code, http.StatusOK, body)
+				status := decodeResponse[workloadStatus](t, body)
+				if !status.inProgress() {
+					if commit && (status.State != "ready" || status.ActiveRevision != target) ||
+						!commit && (status.State != "failed" || status.ActiveRevision != active || !status.Restored) {
+						t.Fatalf("wrong settled outcome: %+v", status)
+					}
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("operation did not settle after Guest recovery: %+v", status)
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			if puts.Load() != 1 || recoveries.Load() != 1 {
+				t.Fatalf("PUT calls=%d, reconcile calls=%d", puts.Load(), recoveries.Load())
+			}
+		})
+	}
+}
+
+func TestWorkloadRecoveryPreservesGuestCandidateAndRollbackErrors(t *testing.T) {
+	f, b, active, target := workloadFixture(t)
+	op := guestapi.WorkloadSwitch{RequestID: "dual-failure", Generation: 1, Revision: target, ActiveRevision: active}
+	guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, guestapi.WorkloadResult{
+			WorkloadSwitch: op, State: "failed", Settled: true,
+			Error: "start candidate: exited before readiness", RollbackError: "previous workload exited",
+		})
+	}))
+	defer guest.Close()
+	f.provider.mu.Lock()
+	f.provider.guestURL = guest.URL
+	f.provider.mu.Unlock()
+	stored := workloadStatus{DesiredRevision: target, ActiveRevision: active, PreviousRevision: active,
+		State: "switching", RequestID: op.RequestID, Generation: op.Generation}
+	if err := f.service.saveWorkload(t.Context(), b, stored); err != nil {
+		t.Fatal(err)
+	}
+	f.reopen(t)
+	code, body := f.call(t, http.MethodGet, "/v1/boxes/"+b.Box.ID+"/workload?requestId="+op.RequestID, testClientToken, "", nil)
+	wantStatus(t, code, http.StatusOK, body)
+	got := decodeResponse[workloadStatus](t, body)
+	if got.State != "failed" || got.ActiveRevision != active || got.Restored ||
+		got.Error == nil || got.Error.Message != "start candidate: exited before readiness" ||
+		got.RollbackError == nil || got.RollbackError.Message != "previous workload exited" {
+		t.Fatalf("Guest errors were lost: %s", body)
+	}
+}
 
 func workloadFixture(t *testing.T) (*coreFixture, boxRecord, string, string) {
 	t.Helper()
@@ -118,7 +237,7 @@ func TestWorkloadRecoveryAtDurablePoints(t *testing.T) {
 				other = active
 			}
 			if state != "switching-no-selector" {
-				if err := f.service.publishWorkloadSelector(b, other); err != nil {
+				if err := f.service.publishWorkloadSelector(b, guestapi.WorkloadSelection{Revision: other}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -168,16 +287,13 @@ func TestWorkloadConcurrentIdempotencyAndSelectorAtomicity(t *testing.T) {
 		t.Fatalf("accepted %d operations", accepted)
 	}
 	file := filepath.Join(f.config.DataDir, "workload-selectors", "boxes", b.Box.ID)
+	selections := []guestapi.WorkloadSelection{{Revision: active}, {Revision: target, Generation: 1}}
 	done := make(chan struct{})
 	errs := make(chan error, 1)
 	go func() {
 		defer close(done)
 		for i := 0; i < 200; i++ {
-			rev := active
-			if i%2 == 0 {
-				rev = target
-			}
-			if err := f.service.publishWorkloadSelector(b, rev); err != nil {
+			if err := f.service.publishWorkloadSelector(b, selections[i%len(selections)]); err != nil {
 				errs <- err
 				return
 			}
@@ -194,7 +310,7 @@ func TestWorkloadConcurrentIdempotencyAndSelectorAtomicity(t *testing.T) {
 			return
 		default:
 			data, err := os.ReadFile(file)
-			if err != nil || (string(data) != active+"\n" && string(data) != target+"\n") {
+			if err != nil || (string(data) != selections[0].String() && string(data) != selections[1].String()) {
 				t.Fatal(fmt.Sprintf("partial selector %q: %v", data, err))
 			}
 		}

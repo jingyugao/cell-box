@@ -1207,10 +1207,15 @@ func TestReadOnlyReleaseActivateSwitchAndWorkerHandoff(t *testing.T) {
 		program := `package main
 import ("fmt"; "os"; "time")
 func main() {
-	if err := os.WriteFile("/workspace/started", []byte(fmt.Sprintf("%d:%d:%s", os.Getuid(), os.Getgid(), os.Args[1])), 0644); err != nil { panic(err) }
+	if len(os.Args) == 1 {
+		if err := os.WriteFile("/workspace/setup", []byte(fmt.Sprint(os.Getuid())), 0644); err != nil { panic(err) }
+		return
+	}
 	if path := os.Getenv("CELLBOX_WORKLOAD_READY_FILE"); path != "" {
+		if err := os.WriteFile("/workspace/ready-env", []byte(path), 0644); err != nil { panic(err) }
 		if err := os.WriteFile(path, nil, 0600); err != nil { panic(err) }
 	}
+	if err := os.WriteFile("/workspace/started", []byte(fmt.Sprintf("%d:%d:%s", os.Getuid(), os.Getgid(), os.Args[1])), 0644); err != nil { panic(err) }
 	time.Sleep(time.Minute)
 }`
 		if err := os.WriteFile(source, []byte(program), 0644); err != nil {
@@ -1263,6 +1268,13 @@ func main() {
 					}
 				}
 			}
+		}
+		goodDir := filepath.Join(scratch, root, "versions", good)
+		if err := os.Mkdir(filepath.Join(goodDir, "protected"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(filepath.Join(goodDir, "bin/app"), filepath.Join(goodDir, "protected/setup")); err != nil {
+			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(scratch, "selector-source/boxes/box-1"), []byte(good), 0644); err != nil {
 			t.Fatal(err)
@@ -1518,6 +1530,10 @@ func main() {
 
 	hotCfg := cfg
 	hotCfg.WorkloadHotSwitch, hotCfg.HarnessRevision = true, good
+	hotCfg.Env = map[string]string{guestapi.WorkloadReleasesEnv: root, guestapi.BoxIDEnv: "box-1", guestapi.WorkloadSetupEnv: "true"}
+	if err := os.Remove("/workspace/started"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
 	hot, err := NewServer(hotCfg, "/bin/guest", false)
 	if err != nil {
 		t.Fatal(err)
@@ -1526,6 +1542,23 @@ func main() {
 	if err := hot.Activate(); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("initial pin retains activation contract", func(t *testing.T) {
+		for deadline := time.Now().Add(3 * time.Second); ; {
+			_, err := os.Stat("/workspace/started")
+			if err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("pinned workload did not start:", err)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		setup, err := os.ReadFile("/workspace/setup")
+		ready, _ := os.ReadFile("/workspace/ready-env")
+		if err != nil || string(setup) != "0" || len(ready) != 0 {
+			t.Fatalf("expected protected setup as root and no ready path, got setup=%q (%v), ready=%q", setup, err, ready)
+		}
+	})
 	activePID := hot.hotWorkloadPID()
 	attempt := func(rev string, generation int64) guestapi.WorkloadResult {
 		t.Helper()
