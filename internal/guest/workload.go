@@ -4,21 +4,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/jingyugao/cell-box/api/agentconfig"
+	"github.com/jingyugao/cell-box/internal/agents"
 	"github.com/jingyugao/cell-box/internal/guestapi"
 	"golang.org/x/sys/unix"
 )
-
-var revisionPattern = regexp.MustCompile("^[0-9a-f]{64}$")
 
 func mountedWorkload(cfg guestapi.Config) bool {
 	return len(cfg.Command) == 2 && cfg.Command[0] == guestapi.Binary && cfg.Command[1] == "mounted-workload"
@@ -198,20 +198,94 @@ func (s *Server) toolExecutable(t guestapi.Tool) (string, error) {
 	return t.Executable, checkImmutable(t.Executable, true)
 }
 
-// setupWorkload runs only the opt-in operator release entry before the agent starts.
+// setupWorkload applies configuration only for the selected immutable release.
 func setupWorkload(self string, cfg guestapi.Config) error {
-	if cfg.Env[guestapi.WorkloadSetupEnv] != "true" {
+	root := cfg.Env[guestapi.WorkloadReleasesEnv]
+	legacy := cfg.Env[guestapi.WorkloadSetupEnv] == "true"
+	if root != "" && len(cfg.Command) == 1 {
+		release := filepath.Dir(cfg.Command[0])
+		if filepath.Dir(release) == filepath.Join(root, "versions") &&
+			guestapi.ValidReleaseDigest(filepath.Base(release)) && cfg.Command[0] == filepath.Join(release, "launch") {
+			manifest, err := readWorkloadManifest(root, release)
+			if err != nil {
+				return fmt.Errorf("read agent.yaml: %w", err)
+			}
+			var setup func() error
+			if legacy {
+				setup = func() error { return runProtectedSetup(self, root, release) }
+			}
+			return configureSelectedWorkload(manifest, release, "/", setup)
+		}
+	}
+	if legacy {
+		return errors.New("workload setup requires a selected mounted release")
+	}
+	return nil
+}
+
+// readWorkloadManifest returns verified bytes, or nil when the release has no manifest.
+func readWorkloadManifest(root, release string) ([]byte, error) {
+	entry := filepath.Join(release, "agent.yaml")
+	dir, err := unix.Openat2(unix.AT_FDCWD, release, &unix.OpenHow{
+		Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS,
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(dir)
+	// NO_XDEV makes the read-only check on the manifest also apply to its
+	// selected release directory. A separately mounted file cannot vouch for it.
+	fd, err := unix.Openat2(dir, "agent.yaml", &unix.OpenHow{
+		Flags: unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NONBLOCK, Resolve: resolveFlags,
+	})
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), entry)
+	defer f.Close()
+	if err := verifyReleaseFile(root, entry, f, false); err != nil {
+		return nil, err
+	}
+	const maxBytes = 1 << 20
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 {
+		return nil, errors.New("agent manifest is empty")
+	}
+	if len(data) > maxBytes {
+		return nil, errors.New("agent manifest exceeds size limit")
+	}
+	return data, nil
+}
+
+func configureSelectedWorkload(data []byte, release, target string, setup func() error) error {
+	if data == nil {
+		if setup != nil {
+			if err := setup(); err != nil {
+				return err
+			}
+		}
+		if err := agents.ClearPluginSettings(target); err != nil {
+			return fmt.Errorf("clear Claude plugin settings: %w", err)
+		}
 		return nil
 	}
-	root := cfg.Env[guestapi.WorkloadReleasesEnv]
-	if len(cfg.Command) != 1 {
-		return errors.New("workload setup requires a selected mounted release")
+	manifest, err := agentconfig.Parse(data)
+	if err != nil {
+		return fmt.Errorf("parse agent.yaml: %w", err)
 	}
-	release := filepath.Dir(cfg.Command[0])
-	if filepath.Dir(release) != filepath.Join(root, "versions") ||
-		!revisionPattern.MatchString(filepath.Base(release)) || cfg.Command[0] != filepath.Join(release, "launch") {
-		return errors.New("workload setup requires a selected mounted release")
+	if err := agents.MaterializeAfterSetup(manifest, release, target, setup); err != nil {
+		return fmt.Errorf("materialize agent.yaml: %w", err)
 	}
+	return nil
+}
+
+func runProtectedSetup(self, root, release string) error {
 	entry := filepath.Join(release, "protected", "setup")
 	if err := verifyProtectedReleaseEntry(root, entry); err != nil {
 		return fmt.Errorf("verify workload setup: %w", err)
@@ -232,12 +306,25 @@ func verifyProtectedReleaseEntry(root, entry string) error {
 		return err
 	}
 	defer f.Close()
+	return verifyReleaseFile(root, entry, f, true)
+}
+
+var errWritableRelease = errors.New("protected release entries require a read-only mount")
+
+func verifyReleaseFile(root, entry string, f *os.File, executable bool) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("protected release entry must be a regular file: %s", entry)
+	}
 	var fs unix.Statfs_t
-	if err = unix.Fstatfs(int(f.Fd()), &fs); err != nil {
+	if err := unix.Fstatfs(int(f.Fd()), &fs); err != nil {
 		return err
 	}
 	if fs.Flags&unix.ST_RDONLY == 0 {
-		return errors.New("protected release entries require a read-only mount")
+		return errWritableRelease
 	}
 	for path := entry; path != filepath.Dir(root); path = filepath.Dir(path) {
 		info, err := os.Lstat(path)
@@ -248,7 +335,7 @@ func verifyProtectedReleaseEntry(root, entry string) error {
 		if !ok || stat.Uid != 0 || info.Mode()&(os.ModeSymlink|022) != 0 {
 			return fmt.Errorf("untrusted protected release path %s", path)
 		}
-		if path == entry && info.Mode().Perm()&0111 == 0 {
+		if path == entry && executable && info.Mode().Perm()&0111 == 0 {
 			return fmt.Errorf("protected release entry is not executable: %s", path)
 		}
 	}
