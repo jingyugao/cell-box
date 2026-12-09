@@ -25,7 +25,7 @@ import (
 const localToolHeader = "X-Cellbox-Worker-Tool"
 const workerBusyHeader = "X-Cellbox-Worker-Busy"
 const workerABI = "cellbox-worker-v1"
-const supervisorCapability = "cellbox-process-control-v2"
+const supervisorCapability = "cellbox-process-control-v3"
 
 type pendingWorkKey struct{}
 
@@ -167,6 +167,7 @@ func ServeWorker(input io.Reader) error {
 	mux := http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/__worker/ready" {
 			out.Header().Set("X-Cellbox-Worker-ABI", workerABI)
+			out.Header().Set("X-Cellbox-Process-Control", supervisorCapability)
 			out.WriteHeader(http.StatusOK)
 			return
 		}
@@ -229,13 +230,13 @@ func (m *guestManager) launch(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodDelete {
 		m.processMu.Lock()
 		defer m.processMu.Unlock()
-		if m.process != nil {
+		if m.workloadPIDLocked() != 0 {
 			if err := stopWorkload(m.process); err != nil {
 				http.Error(w, "could not stop workload", 500)
 				return
 			}
-			m.process, m.processDone, m.command = nil, nil, nil
 		}
+		m.process, m.processDone, m.command = nil, nil, nil
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -257,14 +258,8 @@ func (m *guestManager) launch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "workload still running", 409)
 		return
 	}
-	// Reap any descendants of an exited workload before starting a replacement.
-	if m.process != nil {
-		if err := stopWorkload(m.process); err != nil {
-			http.Error(w, "could not stop workload", 500)
-			return
-		}
-		m.process, m.processDone, m.command = nil, nil, nil
-	}
+	// A completed command owns any descendants it left behind. Forget its PID.
+	m.process, m.processDone, m.command = nil, nil, nil
 	cfg := m.cfg
 	cfg.Command = argv
 	proc, done, err := startWorkloadWithWait(m.self, cfg)
@@ -282,6 +277,7 @@ func (m *guestManager) workloadPIDLocked() int {
 	}
 	select {
 	case <-m.processDone:
+		m.process, m.processDone, m.command = nil, nil, nil
 		return 0
 	default:
 		return m.process.Pid

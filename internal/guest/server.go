@@ -387,7 +387,7 @@ func (s *Server) Shutdown() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.proc != nil {
-		_ = killWorkload(s.proc)
+		_ = stopWorkload(s.proc)
 	}
 }
 

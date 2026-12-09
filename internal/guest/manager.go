@@ -302,16 +302,10 @@ func (m *guestManager) install(binary, revision string) error {
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) && g.alive() {
 		res, e := client.Get("http://worker/__worker/ready")
-		if e == nil && (res.StatusCode != 200 || res.Header.Get("X-Cellbox-Worker-ABI") != workerABI) {
-			res.Body.Close()
-			// Older signed workers use /healthz for the ABI handshake. Its
-			// workload failure status must not prevent worker recovery.
-			res, e = client.Get("http://worker/healthz")
-		}
 		if e == nil {
 			io.Copy(io.Discard, io.LimitReader(res.Body, 1024))
 			res.Body.Close()
-			if (res.StatusCode == 200 || res.StatusCode == 503) && res.Header.Get("X-Cellbox-Worker-ABI") == workerABI {
+			if res.StatusCode == http.StatusOK && res.Header.Get("X-Cellbox-Worker-ABI") == workerABI && res.Header.Get("X-Cellbox-Process-Control") == supervisorCapability {
 				m.mu.Lock()
 				old := m.current
 				m.current = g

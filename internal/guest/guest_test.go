@@ -1242,38 +1242,20 @@ func TestManagedWorkloadHandoffAfterExit(t *testing.T) {
 	}
 }
 
-func TestStopWorkloadKillsGroupAfterLeaderExits(t *testing.T) {
-	// Isolate the production subreaper from the rest of the test process.
-	if os.Getenv("CELLBOX_REAPER_TEST") != "1" {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestStopWorkloadKillsGroupAfterLeaderExits$", "-test.v")
-		cmd.Env = append(os.Environ(), "CELLBOX_REAPER_TEST=1")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("reaper subprocess: %v\n%s", err, out)
-		}
-		return
+func TestStopActiveSupervisorWaitsForItsChild(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "child")
+	cmd := exec.Command("/bin/sh", "-c", `trap 'kill -TERM "$child" 2>/dev/null; wait "$child"; exit 0' TERM; sleep 60 & child=$!; echo "$child" > "$1"; wait "$child"`, "supervisor", pidFile)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
 	}
-	dir := t.TempDir()
-	bin := filepath.Join(dir, "agent")
-	build := exec.Command("go", "build", "-o", bin, "github.com/jingyugao/cell-box/cmd/cellbox-container-agent")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build agent: %v\n%s", err, out)
-	}
-	pidFile := filepath.Join(dir, "child")
-	cfg := testConfig(t)
-	cfg.Command = []string{"/bin/sh", "-c", `/bin/sh -c 'trap "" TERM; echo $$ > "$1"; exec /bin/sleep 60' child "$1" & while [ ! -s "$1" ]; do sleep .01; done; exit 0`, "parent", pidFile}
-	manager := &guestManager{cfg: cfg, self: bin}
-	argv, _ := json.Marshal(cfg.Command)
-	res := request(http.HandlerFunc(manager.launch), "POST", "/process", bytes.NewReader(argv))
-	if res.Code != http.StatusOK {
-		t.Fatalf("launch: %d %s", res.Code, res.Body)
-	}
-	defer stopWorkload(manager.process)
+	done := trackWorkload(cmd)
+	defer func() { _ = stopWorkload(cmd.Process) }()
 	var childPID int
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		b, err := os.ReadFile(pidFile)
-		if err == nil {
-			childPID, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+		if data, err := os.ReadFile(pidFile); err == nil {
+			childPID, _ = strconv.Atoi(strings.TrimSpace(string(data)))
 			if childPID > 0 {
 				break
 			}
@@ -1281,44 +1263,64 @@ func TestStopWorkloadKillsGroupAfterLeaderExits(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if childPID == 0 {
-		t.Fatal("child did not start")
+		t.Fatal("supervisor did not start its child")
 	}
-	select {
-	case <-manager.processDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("leader did not exit before stop")
-	}
-	started := time.Now()
-	res = request(http.HandlerFunc(manager.launch), "DELETE", "/process", nil)
+	manager := &guestManager{process: cmd.Process, processDone: done}
+	res := request(http.HandlerFunc(manager.launch), "DELETE", "/process", nil)
 	if res.Code != http.StatusNoContent {
-		t.Fatalf("supervisor stop: %d %s", res.Code, res.Body)
-	}
-	if time.Since(started) < 3*time.Second {
-		t.Fatal("returned before TERM grace period and KILL")
-	}
-	var info unix.Siginfo
-	if err := unix.Waitid(unix.P_PID, childPID, &info, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT, nil); !errors.Is(err, unix.ECHILD) {
-		t.Fatalf("orphan was not reaped by production reaper: %v", err)
+		t.Fatalf("stop: %d %s", res.Code, res.Body)
 	}
 	if err := unix.Kill(childPID, 0); !errors.Is(err, unix.ESRCH) {
-		t.Fatalf("child still exists: %v", err)
+		t.Fatalf("supervisor did not wait for child: %v", err)
 	}
 }
 
-func TestRetiredWorkloadNeverSignalsReusedGroup(t *testing.T) {
-	if err := enableWorkloadReaper(); err != nil {
+func TestStopActiveSupervisorEscalatesToKill(t *testing.T) {
+	ready := filepath.Join(t.TempDir(), "ready")
+	cmd := exec.Command("/bin/sh", "-c", `trap '' TERM; echo ready > "$1"; exec /bin/sleep 60`, "supervisor", ready)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	done := trackWorkload(cmd)
+	defer func() { _ = stopWorkload(cmd.Process) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("supervisor did not start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	manager := &guestManager{process: cmd.Process, processDone: done}
+	started := time.Now()
+	res := request(http.HandlerFunc(manager.launch), "DELETE", "/process", nil)
+	if res.Code != http.StatusNoContent || time.Since(started) < 3*time.Second {
+		t.Fatalf("stop did not wait before KILL: %d %s, elapsed %s", res.Code, res.Body, time.Since(started))
+	}
+	select {
+	case <-done:
+	default:
+		t.Fatal("direct command was not waited for")
+	}
+	if manager.process != nil || cmd.ProcessState == nil || cmd.ProcessState.Success() {
+		t.Fatal("stopped command state was not recorded")
+	}
+}
+
+func TestExitedSupervisorCleanupDoesNotSignalOldGroup(t *testing.T) {
 	old := exec.Command("/bin/true")
 	old.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := old.Start(); err != nil {
 		t.Fatal(err)
 	}
-	w := trackWorkload(old)
+	done := trackWorkload(old)
 	select {
-	case <-w.retired:
+	case <-done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("workload was not retired")
+		t.Fatal("command was not waited for")
 	}
 	other := exec.Command("/bin/sleep", "60")
 	other.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -1326,21 +1328,14 @@ func TestRetiredWorkloadNeverSignalsReusedGroup(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = other.Process.Kill(); _ = other.Wait() }()
-	// Model reuse deterministically: the retained process object now names the
-	// unrelated live group, while its original lifecycle is already retired.
-	old.Process.Pid = other.Process.Pid
-	manager := &guestManager{process: old.Process, processDone: w.exited}
+	// Simulate a stale numeric PID now belonging to an unrelated process group.
+	manager := &guestManager{process: &os.Process{Pid: other.Process.Pid}, processDone: done}
 	res := request(http.HandlerFunc(manager.launch), "DELETE", "/process", nil)
-	if res.Code != http.StatusNoContent {
-		t.Fatalf("stop retired group: %d %s", res.Code, res.Body)
+	if res.Code != http.StatusNoContent || manager.process != nil {
+		t.Fatalf("cleanup: %d %s", res.Code, res.Body)
 	}
 	if err := other.Process.Signal(syscall.Signal(0)); err != nil {
-		t.Fatalf("unrelated group was signaled: %v", err)
-	}
-	time.Sleep(100 * time.Millisecond)
-	var info unix.Siginfo
-	if err := unix.Waitid(unix.P_PID, other.Process.Pid, &info, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT, nil); err != nil || info.Signo != 0 {
-		t.Fatalf("unrelated group exited after cleanup: info=%+v error=%v", info, err)
+		t.Fatalf("unrelated process was signaled: %v", err)
 	}
 }
 
@@ -1351,26 +1346,74 @@ func TestWorkerRejectsOldSupervisorBeforeHandshake(t *testing.T) {
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build agent: %v\n%s", err, out)
 	}
-	listener, err := net.Listen("unix", filepath.Join(dir, "control"))
+	for _, capability := range []string{"", "cellbox-process-control-v2"} {
+		t.Run(fmt.Sprintf("capability=%q", capability), func(t *testing.T) {
+			dir, err := os.MkdirTemp("", "cb-ctl-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(dir)
+			listener, err := net.Listen("unix", filepath.Join(dir, "control"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if capability == "" {
+					http.NotFound(w, r)
+					return
+				}
+				writeJSON(w, http.StatusOK, capability)
+			})}
+			go server.Serve(listener)
+			defer server.Close()
+			socket := filepath.Join(dir, "worker")
+			input, _ := json.Marshal(workerStart{Config: testConfig(t), Directory: dir, Socket: socket})
+			cmd := exec.Command(bin, "__worker")
+			cmd.Stdin = bytes.NewReader(input)
+			out, err := cmd.CombinedOutput()
+			if err == nil || !strings.Contains(string(out), "incompatible supervisor process control") {
+				t.Fatalf("worker accepted old supervisor: %v %s", err, out)
+			}
+			if _, err := os.Stat(socket); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("worker opened handshake socket: %v", err)
+			}
+		})
+	}
+}
+
+func TestOldWorkerHelper(t *testing.T) {
+	if os.Getenv("CELLBOX_TEST_OLD_WORKER") != "1" {
+		return
+	}
+	var start workerStart
+	if err := json.NewDecoder(os.Stdin).Decode(&start); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("unix", start.Socket)
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// The old supervisor only implements POST /process.
-		http.NotFound(w, r)
-	})}
-	go server.Serve(listener)
-	defer server.Close()
-	socket := filepath.Join(dir, "worker")
-	input, _ := json.Marshal(workerStart{Config: testConfig(t), Directory: dir, Socket: socket})
-	cmd := exec.Command(bin, "__worker")
-	cmd.Stdin = bytes.NewReader(input)
-	out, err := cmd.CombinedOutput()
-	if err == nil || !strings.Contains(string(out), "incompatible supervisor process control") {
-		t.Fatalf("worker accepted old supervisor: %v %s", err, out)
+	_ = http.Serve(l, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Cellbox-Worker-ABI", workerABI)
+		w.WriteHeader(http.StatusOK)
+	}))
+}
+
+func TestSupervisorRejectsOldWorkerWithoutProcessControlCapability(t *testing.T) {
+	t.Setenv("CELLBOX_TEST_OLD_WORKER", "1")
+	dir := t.TempDir()
+	helper := filepath.Join(dir, "old-worker")
+	contents := fmt.Sprintf("#!/bin/sh\nexec %q -test.run=^TestOldWorkerHelper$\n", os.Args[0])
+	if err := os.WriteFile(helper, []byte(contents), 0700); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(socket); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("worker opened handshake socket: %v", err)
+	m := &guestManager{self: helper, directory: dir}
+	if err := m.install(helper, "old"); err == nil {
+		m.current.retire()
+		t.Fatal("supervisor accepted worker without process-control capability")
+	}
+	if m.current != nil {
+		t.Fatal("incompatible worker became current")
 	}
 }
 
