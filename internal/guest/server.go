@@ -34,6 +34,7 @@ type Server struct {
 	revision            string
 	proc                *os.Process
 	monitorWorkload     bool
+	workloadFailed      bool
 	proxyTransport      *http.Transport
 	identityMu          sync.Mutex
 	identity            string
@@ -60,7 +61,7 @@ func (s *Server) Handler() http.Handler {
 		}
 		s.mu.Lock()
 		running, err := s.workloadAlive()
-		failed := s.monitorWorkload && (err != nil || !running)
+		failed := s.workloadFailed || s.monitorWorkload && (err != nil || !running)
 		s.mu.Unlock()
 		if failed {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "workload failed"})
@@ -340,7 +341,7 @@ func (s *Server) Activate() error {
 	if s.active || s.restoring {
 		if s.active {
 			running, err := s.workloadAlive()
-			if s.monitorWorkload && (err != nil || !running) {
+			if s.workloadFailed || s.monitorWorkload && (err != nil || !running) {
 				return errors.New("workload has exited")
 			}
 			return nil

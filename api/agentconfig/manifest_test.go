@@ -255,6 +255,7 @@ func TestV1alpha2CommandAndPorts(t *testing.T) {
 		`{"cmd":[""]}`, `{"cmd":["/bin/app"]}`, `{"cmd":["../app"]}`, `{"cmd":["bin/../app"]}`,
 		`{"cmd":["bin//app"]}`, `{"cmd":["bin\\app"]}`, `{"cmd":["app","a\u0000b"]}`,
 		`{"cmd":null}`, `{"agents":{"codex":{"port":null}}}`, `{"agents":{"codex":{"port":0}}}`,
+		`{"cmd":["app",null]}`, `{"cmd":["app",42]}`, `{"cmd":["app",true]}`, `{"cmd":["app",{}]}`,
 		`{"agents":{"codex":{"port":65536}}}`, `{"agents":{"claudeCode":{"port":-1}}}`,
 		`{"agents":{"codex":{"port":12},"claudeCode":{"port":12}}}`,
 	} {
@@ -273,6 +274,19 @@ func TestV1alpha2CommandAndPorts(t *testing.T) {
 		if _, err := Parse([]byte(data)); err == nil {
 			t.Errorf("v1alpha1 accepted %s", spec)
 		}
+	}
+}
+
+func TestCommandArgumentsRequireStringsInYAML(t *testing.T) {
+	for _, item := range []string{"null", "~", "42", "true", "{}", "[]"} {
+		data := "apiVersion: agents.cellbox.io/v1alpha2\nkind: AgentConfiguration\nmetadata:\n  name: runtime\nspec:\n  cmd: [app, " + item + "]\n"
+		if _, err := Parse([]byte(data)); err == nil {
+			t.Errorf("accepted YAML argument %s", item)
+		}
+	}
+	data := "apiVersion: agents.cellbox.io/v1alpha2\nkind: AgentConfiguration\nmetadata:\n  name: runtime\nspec:\n  cmd: [app, '', 'null']\n"
+	if _, err := Parse([]byte(data)); err != nil {
+		t.Fatalf("valid string arguments rejected: %v", err)
 	}
 }
 

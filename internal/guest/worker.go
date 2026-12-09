@@ -25,7 +25,9 @@ import (
 const localToolHeader = "X-Cellbox-Worker-Tool"
 const workerBusyHeader = "X-Cellbox-Worker-Busy"
 const workerABI = "cellbox-worker-v1"
-const supervisorCapability = "cellbox-process-control-v3"
+
+// v4 also requires workers to preserve failed workload state across handoff.
+const supervisorCapability = "cellbox-process-control-v4"
 
 type pendingWorkKey struct{}
 
@@ -39,6 +41,7 @@ type workerStart struct {
 type workerState struct {
 	ABI, Identity, BoxID, Revision string
 	Active, MonitorWorkload        bool
+	WorkloadFailed                 bool `json:",omitempty"`
 }
 
 func unixTransport(path string) *http.Transport {
@@ -130,7 +133,7 @@ func ServeWorker(input io.Reader) error {
 		defer stateMu.Unlock()
 		s.mu.Lock()
 		s.identityMu.Lock()
-		state := workerState{workerABI, s.identity, s.boxID, s.revision, s.active, s.monitorWorkload}
+		state := workerState{workerABI, s.identity, s.boxID, s.revision, s.active, s.monitorWorkload, s.workloadFailed}
 		s.identityMu.Unlock()
 		s.mu.Unlock()
 		raw, err := json.Marshal(state)
@@ -150,6 +153,7 @@ func ServeWorker(input io.Reader) error {
 			return errors.New("incompatible Guest handoff state")
 		}
 		s.identity, s.boxID, s.revision, s.active, s.monitorWorkload = state.Identity, state.BoxID, state.Revision, state.Active, state.MonitorWorkload
+		s.workloadFailed = state.WorkloadFailed
 		if w.WorkloadPID > 0 {
 			s.proc = &os.Process{Pid: w.WorkloadPID}
 		}

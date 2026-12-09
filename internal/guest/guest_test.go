@@ -1122,6 +1122,211 @@ func TestV2WorkloadExitIsObservable(t *testing.T) {
 	}
 }
 
+// This exercises real mount and credential transitions. Run as root on a
+// Linux host with mount namespaces; ordinary unprivileged test runs skip it.
+func TestReadOnlyReleaseActivateSwitchAndWorkerHandoff(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root for a private read-only mount and non-root Agent credentials")
+	}
+	const child = "CELLBOX_TEST_REAL_RELEASE_CHILD"
+	const root = "/var/lib/cellbox/shared/releases"
+	good, bad, idle := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)
+	if os.Getenv(child) == "" {
+		scratch := t.TempDir()
+		if err := os.Chmod(scratch, 0755); err != nil {
+			t.Fatal(err)
+		}
+		for _, dir := range []string{"bin", "workspace", "manager", "etc", "proc", "dev", strings.TrimPrefix(root, "/") + "/boxes"} {
+			if err := os.MkdirAll(filepath.Join(scratch, dir), 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Chmod(filepath.Join(scratch, "workspace"), 0777); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Mknod(filepath.Join(scratch, "dev/null"), unix.S_IFCHR|0666, int(unix.Mkdev(1, 3))); err != nil {
+			t.Fatal(err)
+		}
+		build := func(out string, args ...string) {
+			t.Helper()
+			cmd := exec.Command("go", append([]string{"build", "-o", out}, args...)...)
+			cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("build fixture: %v\n%s", err, output)
+			}
+		}
+		build(filepath.Join(scratch, "bin/guest"), "github.com/jingyugao/cell-box/cmd/cellbox-container-agent")
+		source := filepath.Join(scratch, "app.go")
+		program := `package main
+import ("fmt"; "os"; "time")
+func main() { if err := os.WriteFile("/workspace/started", []byte(fmt.Sprintf("%d:%d:%s", os.Getuid(), os.Getgid(), os.Args[1])), 0644); err != nil { panic(err) }; time.Sleep(time.Minute) }`
+		if err := os.WriteFile(source, []byte(program), 0644); err != nil {
+			t.Fatal(err)
+		}
+		for _, rev := range []string{good, bad, idle} {
+			release := filepath.Join(scratch, root, "versions", rev)
+			if err := os.MkdirAll(filepath.Join(release, "bin"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			cmd := `"cmd":["bin/app","a b"]`
+			if rev == idle {
+				cmd = `"cmd":[]`
+			}
+			manifest := `{"apiVersion":"agents.cellbox.io/v1alpha2","kind":"AgentConfiguration","metadata":{"name":"runtime"},"spec":{` + cmd + `}}`
+			if err := os.WriteFile(filepath.Join(release, "agent.yaml"), []byte(manifest), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if rev != idle {
+				build(filepath.Join(release, "bin/app"), source)
+				if rev == bad {
+					if err := os.Chmod(filepath.Join(release, "bin/app"), 0744); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+		}
+		cmd := exec.Command(os.Args[0], "-test.run=^TestReadOnlyReleaseActivateSwitchAndWorkerHandoff$")
+		cmd.Dir = scratch
+		cmd.Env = append(os.Environ(), child+"=1")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWNS}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("private Guest: %v\n%s", err, out)
+		}
+		return
+	}
+	if err := unix.Mount("", "/", "", unix.MS_PRIVATE|unix.MS_REC, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Chroot("."); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir("/"); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mount("proc", "/proc", "proc", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	versions := root + "/versions"
+	if err := unix.Mount(versions, versions, "", unix.MS_BIND, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mount("", versions, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
+		t.Fatal(err)
+	}
+	selectRelease := func(rev string) {
+		t.Helper()
+		if err := os.WriteFile(root+"/boxes/box-1", []byte(rev), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	selectRelease(good)
+	cfg := guestapi.DefaultConfig()
+	cfg.Command = []string{guestapi.Binary, "mounted-workload"}
+	cfg.Env = map[string]string{guestapi.WorkloadReleasesEnv: root, guestapi.BoxIDEnv: "box-1"}
+	m := &guestManager{cfg: cfg, self: "/bin/guest", directory: "/manager", staged: true}
+	l, err := net.Listen("unix", "/manager/control")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctl := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		result := httptest.NewRecorder()
+		m.launch(result, r)
+		if result.Code >= 400 {
+			fmt.Fprintf(os.Stderr, "supervisor %s %s: %s", r.Method, r.URL.Path, result.Body)
+		}
+		for k, values := range result.Header() {
+			w.Header()[k] = values
+		}
+		w.WriteHeader(result.Code)
+		_, _ = w.Write(result.Body.Bytes())
+	})}
+	go ctl.Serve(l)
+	defer ctl.Close()
+	defer func() {
+		request(http.HandlerFunc(m.launch), "DELETE", "/process", nil)
+		m.mu.Lock()
+		g := m.current
+		m.current = nil
+		m.mu.Unlock()
+		if g != nil {
+			g.retire()
+		}
+	}()
+	if err := m.install(m.self, "first"); err != nil {
+		t.Fatal(err)
+	}
+	forward := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { m.forward(w, r, false) })
+	check := func(method, path string, body io.Reader, want int) {
+		t.Helper()
+		got := request(forward, method, path, body)
+		if got.Code != want {
+			t.Fatalf("%s %s: got %d, want %d: %s", method, path, got.Code, want, got.Body)
+		}
+	}
+	update := func(rev string, want int) {
+		t.Helper()
+		selectRelease(rev)
+		check("PUT", "/v1/workload", strings.NewReader(`{"revision":"`+rev+`"}`), want)
+	}
+	check("POST", "/v1/activate", nil, 204)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		b, err := os.ReadFile("/workspace/started")
+		if err == nil {
+			if string(b) != "11000:11000:a b" {
+				t.Fatalf("unexpected workload identity/argv: %q", b)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("workload did not start: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	check("GET", "/healthz", nil, 200)
+	m.processMu.Lock()
+	pid, done := m.process.Pid, m.processDone
+	m.processMu.Unlock()
+	if err := unix.Kill(pid, unix.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("crashed workload was not reaped")
+	}
+	check("GET", "/healthz", nil, 503)
+	update(bad, 500)
+	check("GET", "/healthz", nil, 503)
+	check("POST", "/v1/activate", nil, 409)
+	if err := m.install(m.self, "handoff-after-failure"); err != nil {
+		t.Fatal(err)
+	}
+	check("GET", "/healthz", nil, 503)
+	check("POST", "/v1/activate", nil, 409)
+	update(good, 204)
+	check("GET", "/healthz", nil, 200)
+	if err := os.MkdirAll("/etc/codex", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("/etc/codex/hooks.json", []byte("invalid"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	update(idle, 500)
+	check("GET", "/healthz", nil, 503)
+	check("POST", "/v1/activate", nil, 409)
+	if err := m.install(m.self, "handoff-after-idle-failure"); err != nil {
+		t.Fatal(err)
+	}
+	check("GET", "/healthz", nil, 503)
+	if err := os.WriteFile("/etc/codex/hooks.json", []byte("{}"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	update(idle, 204)
+	check("GET", "/healthz", nil, 200)
+	check("POST", "/v1/activate", nil, 204)
+}
+
 // Exercise a real supervisor control socket and actual worker generations. The
 // handoff state is seeded to isolate process ownership from mount setup.
 func TestManagedWorkloadHandoffAfterExit(t *testing.T) {
@@ -1346,7 +1551,7 @@ func TestWorkerRejectsOldSupervisorBeforeHandshake(t *testing.T) {
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build agent: %v\n%s", err, out)
 	}
-	for _, capability := range []string{"", "cellbox-process-control-v2"} {
+	for _, capability := range []string{"", "cellbox-process-control-v2", "cellbox-process-control-v3"} {
 		t.Run(fmt.Sprintf("capability=%q", capability), func(t *testing.T) {
 			dir, err := os.MkdirTemp("", "cb-ctl-")
 			if err != nil {
@@ -1382,7 +1587,8 @@ func TestWorkerRejectsOldSupervisorBeforeHandshake(t *testing.T) {
 }
 
 func TestOldWorkerHelper(t *testing.T) {
-	if os.Getenv("CELLBOX_TEST_OLD_WORKER") != "1" {
+	capability := os.Getenv("CELLBOX_TEST_OLD_WORKER")
+	if capability == "" {
 		return
 	}
 	var start workerStart
@@ -1395,25 +1601,32 @@ func TestOldWorkerHelper(t *testing.T) {
 	}
 	_ = http.Serve(l, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Cellbox-Worker-ABI", workerABI)
+		if capability != "none" {
+			w.Header().Set("X-Cellbox-Process-Control", capability)
+		}
 		w.WriteHeader(http.StatusOK)
 	}))
 }
 
 func TestSupervisorRejectsOldWorkerWithoutProcessControlCapability(t *testing.T) {
-	t.Setenv("CELLBOX_TEST_OLD_WORKER", "1")
-	dir := t.TempDir()
-	helper := filepath.Join(dir, "old-worker")
-	contents := fmt.Sprintf("#!/bin/sh\nexec %q -test.run=^TestOldWorkerHelper$\n", os.Args[0])
-	if err := os.WriteFile(helper, []byte(contents), 0700); err != nil {
-		t.Fatal(err)
-	}
-	m := &guestManager{self: helper, directory: dir}
-	if err := m.install(helper, "old"); err == nil {
-		m.current.retire()
-		t.Fatal("supervisor accepted worker without process-control capability")
-	}
-	if m.current != nil {
-		t.Fatal("incompatible worker became current")
+	for _, capability := range []string{"none", "cellbox-process-control-v3"} {
+		t.Run(capability, func(t *testing.T) {
+			t.Setenv("CELLBOX_TEST_OLD_WORKER", capability)
+			dir := t.TempDir()
+			helper := filepath.Join(dir, "old-worker")
+			contents := fmt.Sprintf("#!/bin/sh\nexec %q -test.run=^TestOldWorkerHelper$\n", os.Args[0])
+			if err := os.WriteFile(helper, []byte(contents), 0700); err != nil {
+				t.Fatal(err)
+			}
+			m := &guestManager{self: helper, directory: dir}
+			if err := m.install(helper, "old"); err == nil {
+				m.current.retire()
+				t.Fatal("supervisor accepted old worker")
+			}
+			if m.current != nil {
+				t.Fatal("incompatible worker became current")
+			}
+		})
 	}
 }
 

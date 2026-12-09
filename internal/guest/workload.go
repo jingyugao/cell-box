@@ -117,7 +117,7 @@ func (s *Server) updateWorkload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "workload has not been activated", 409)
 		return
 	}
-	if v2 && len(cfg.Command) == 0 && !s.monitorWorkload && s.proc == nil && s.revision == revision {
+	if v2 && len(cfg.Command) == 0 && !s.workloadFailed && !s.monitorWorkload && s.proc == nil && s.revision == revision {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -147,12 +147,14 @@ func (s *Server) updateWorkload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.proc, s.revision, s.monitorWorkload = nil, "", false
+	s.workloadFailed = true
 	if v2 && len(cfg.Command) == 0 {
 		if err := setupSelectedRelease(s.self, cfg, filepath.Join(cfg.Env[guestapi.WorkloadReleasesEnv], "versions", revision)); err != nil {
 			http.Error(w, "could not prepare workload", 500)
 			return
 		}
 		s.revision = revision
+		s.workloadFailed = false
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -162,6 +164,7 @@ func (s *Server) updateWorkload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.proc, s.revision, s.monitorWorkload = p, revision, v2
+	s.workloadFailed = false
 	w.WriteHeader(http.StatusNoContent)
 }
 

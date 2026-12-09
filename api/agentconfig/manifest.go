@@ -164,6 +164,17 @@ func Parse(data []byte) (Manifest, error) {
 	if raw.Spec.Cmd != nil && (m.APIVersion == Version1 || string(raw.Spec.Cmd) == "null") {
 		return Manifest{}, errors.New("invalid cmd declaration")
 	}
+	if raw.Spec.Cmd != nil {
+		var args []json.RawMessage
+		if err := json.Unmarshal(raw.Spec.Cmd, &args); err != nil {
+			return Manifest{}, errors.New("cmd must be an array of strings")
+		}
+		for i, arg := range args {
+			if len(arg) == 0 || arg[0] != '"' {
+				return Manifest{}, fmt.Errorf("cmd[%d] must be a string", i)
+			}
+		}
+	}
 	if err := m.Validate(); err != nil {
 		return Manifest{}, err
 	}

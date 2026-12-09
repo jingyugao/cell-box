@@ -143,17 +143,23 @@ func ValidateRelease(m agentconfig.Manifest, releaseRoot string) error {
 		if err != nil {
 			return fmt.Errorf("verify release entry %s: %w", path, err)
 		}
-		f.Close()
 		mode := info.Mode().Perm()
+		if len(m.Spec.Cmd) > 0 && path == m.Spec.Cmd[0] {
+			// Require every permission class to execute, independent of the
+			// configured Agent UID/GID. An extended ACL could override this.
+			_, aclErr := unix.Fgetxattr(int(f.Fd()), "system.posix_acl_access", nil)
+			if mode&0111 != 0111 || (aclErr != unix.ENODATA && aclErr != unix.ENOTSUP && aclErr != unix.EOPNOTSUPP) {
+				f.Close()
+				return fmt.Errorf("release entry %s must be executable by all permission classes without an extended ACL", path)
+			}
+		}
+		f.Close()
 		// Published Harness images use 0644/0755 on a read-only mount.
 		if mode&0200 != 0 && fs.Flags&unix.ST_RDONLY == 0 {
 			return fmt.Errorf("release entry %s is writable", path)
 		}
 		if path == "bin/node" && mode&0111 == 0 {
 			return errors.New("release bin/node is not executable")
-		}
-		if len(m.Spec.Cmd) > 0 && path == m.Spec.Cmd[0] && mode&0111 == 0 {
-			return fmt.Errorf("release entry %s is not executable", path)
 		}
 	}
 	if c := m.Spec.Agents.ClaudeCode; c != nil {
