@@ -29,6 +29,10 @@ func (s *Service) updateWorkload(w http.ResponseWriter, r *http.Request) {
 		fail(w, apiError("UNSUPPORTED_CAPABILITY", "Box profile does not configure mounted workload releases"))
 		return
 	}
+	if pinned := b.Box.HarnessRevision; pinned != "" && pinned != input.Revision {
+		fail(w, apiError("CONFLICT", "This Box pins a Harness revision. Create a Box from the target template revision to change it."))
+		return
+	}
 	body, _ := json.Marshal(input)
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()

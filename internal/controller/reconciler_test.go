@@ -699,3 +699,31 @@ func TestInventoryFailureKeepsPausePending(t *testing.T) {
 		t.Fatalf("pause did not complete after index recovery: %s", w.Status.Phase)
 	}
 }
+
+func TestProtectedHarnessAndExistingSelectionMounts(t *testing.T) {
+	_, _, w := fixture(t)
+	w.Spec.SharedReadOnlyHostPath = "/srv/management"
+	legacy := api.WarmSpecFingerprint(w)
+	w.Spec.HarnessHostPath = "/srv/published/harness"
+	w.Status.SpecHash = fingerprint(w)
+	if err := validate(w); err != nil {
+		t.Fatal(err)
+	}
+	if legacy == api.WarmSpecFingerprint(w) {
+		t.Fatal("shared and separate release layouts cannot reuse the same warm sandbox")
+	}
+	volumes, mounts := hostVolumes(w), hostMounts(w)
+	if len(volumes) != 2 || volumes[1].HostPath.Path != w.Spec.HarnessHostPath ||
+		len(mounts) != 3 || mounts[1].Name != "harness" || !mounts[1].ReadOnly ||
+		mounts[1].MountPath != api.SharedMountPath+"/harness" || mounts[2].Name != "shared" ||
+		mounts[2].SubPath != "harness/boxes" || mounts[2].MountPath != api.SharedMountPath+"/harness/boxes" || !mounts[2].ReadOnly {
+		t.Fatalf("incorrect runtime mounts: %v, %v", volumes, mounts)
+	}
+	w.Status.SpecHash = ""
+	for _, invalid := range []string{"/srv", "/srv/management", "/srv/management/harness", "/srv/x/../release"} {
+		w.Spec.HarnessHostPath = invalid
+		if validate(w) == nil {
+			t.Fatalf("unsafe publisher path %q", invalid)
+		}
+	}
+}

@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,11 +19,14 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/jingyugao/cell-box/internal/archivelimits"
 	"github.com/jingyugao/cell-box/internal/guestapi"
+	"golang.org/x/sys/unix"
+	"sigs.k8s.io/yaml/goyaml.v3"
 )
 
 func testConfig(t *testing.T) guestapi.Config {
@@ -775,5 +780,270 @@ func TestIndependentPlatformSelection(t *testing.T) {
 		if err != nil || revision != h || cfg.Env[guestapi.BoxIDEnv] != s.boxID {
 			t.Fatalf("workload selection %q: %v", revision, err)
 		}
+	}
+}
+
+func TestPinnedHarnessIgnoresMutableWorkloadSelection(t *testing.T) {
+	root := t.TempDir()
+	pinned, other := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	entry := filepath.Join(root, "versions", pinned, "launch")
+	if err := os.MkdirAll(filepath.Dir(entry), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(entry, []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "boxes"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{"current", filepath.Join("boxes", "box-one")} {
+		if err := os.WriteFile(filepath.Join(root, file), []byte(other), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &Server{boxID: "box-one", cfg: guestapi.Config{
+		Command: []string{guestapi.Binary, "mounted-workload"}, HarnessRevision: pinned,
+		Env: map[string]string{guestapi.WorkloadReleasesEnv: root, guestapi.ReleaseToolsEnv: "tool"},
+	}}
+	cfg, revision, err := s.selectedWorkload()
+	if err != nil || revision != pinned || len(cfg.Command) != 1 || cfg.Command[0] != entry {
+		t.Fatalf("pinned workload selected %q with command %v: %v", revision, cfg.Command, err)
+	}
+	if err := os.Remove(entry); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.selectedWorkload(); !os.IsNotExist(err) {
+		t.Fatalf("missing pinned workload must fail: %v", err)
+	}
+}
+
+const mountedManifest = `apiVersion: agents.cellbox.io/v1alpha1
+kind: AgentConfiguration
+metadata: {name: mounted}
+spec: {agents: {codex: {hooks: {stop: [{name: link, handler: hooks/link.mjs}]}}}}
+`
+
+const duplicateKindManifest = "kind: AgentConfiguration\n" + mountedManifest
+
+func TestMountedWorkloadManifestGatesLaunch(t *testing.T) {
+	root := t.TempDir()
+	release := filepath.Join(root, "versions", strings.Repeat("b", 64))
+	if err := os.MkdirAll(release, 0755); err != nil {
+		t.Fatal(err)
+	}
+	entry := filepath.Join(release, "launch")
+	if err := os.WriteFile(entry, []byte("#!/bin/sh\n"), 0555); err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig(t)
+	cfg.Env = map[string]string{guestapi.WorkloadReleasesEnv: root}
+	cfg.Command = []string{entry}
+	proc, err := startWorkload("/bin/true", cfg)
+	if err != nil || proc == nil {
+		t.Fatalf("release without agent.yaml could not launch: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(release, "agent.yaml"), []byte(mountedManifest), 0444); err != nil {
+		t.Fatal(err)
+	}
+	proc, err = startWorkload("/bin/true", cfg)
+	if proc != nil || !errors.Is(err, errWritableRelease) {
+		t.Fatalf("valid manifest on a writable mount: process=%v error=%v", proc, err)
+	}
+}
+
+// The cross-repository offline smoke test supplies a real, read-only CoCell
+// release. Emit the exact Guest-generated fragment for the unprivileged Claude
+// process in the next namespace. All Guest writes stay under t.TempDir().
+func TestPackagedClaudePluginRelease(t *testing.T) {
+	release := os.Getenv("CELLBOX_TEST_CLAUDE_PLUGIN_RELEASE")
+	if release == "" {
+		t.Skip("run CoCell's test_claude_plugins_native.py with the cached Harness inputs")
+	}
+	data, err := readWorkloadManifest(filepath.Dir(filepath.Dir(release)), release)
+	if err != nil || len(data) == 0 {
+		t.Fatalf("read mounted agent.yaml: %v", err)
+	}
+	target := t.TempDir()
+	if err := os.Chmod(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := configureSelectedWorkload(data, release, target, nil); err != nil {
+		t.Fatal(err)
+	}
+	fragment, err := os.ReadFile(filepath.Join(target, "etc/claude-code/managed-settings.d/50-cellbox-plugins.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !json.Valid(fragment) {
+		t.Fatal("invalid native plugin settings")
+	}
+	t.Logf("PLUGIN_SETTINGS=%s", base64.StdEncoding.EncodeToString(fragment))
+}
+
+func TestSelectedWorkloadMergesAfterProtectedSetup(t *testing.T) {
+	release, target := t.TempDir(), t.TempDir()
+	for _, entry := range []string{"bin/node", "hooks/link.mjs"} {
+		path := filepath.Join(release, entry)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, nil, 0555); err != nil {
+			t.Fatal(err)
+		}
+	}
+	config := filepath.Join(target, "etc/codex/hooks.json")
+	calls := 0
+	setup := func() error {
+		calls++
+		if err := os.MkdirAll(filepath.Dir(config), 0755); err != nil {
+			return err
+		}
+		return os.WriteFile(config, []byte(`{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"hindsight-retain"}]}]}}`), 0644)
+	}
+	t.Run("malformed verified bytes stop before setup", func(t *testing.T) {
+		err := configureSelectedWorkload([]byte(duplicateKindManifest), release, target, setup)
+		var parseErr *yaml.TypeError
+		if !errors.As(err, &parseErr) || calls != 0 {
+			t.Fatalf("expected YAML parse failure before setup: calls=%d err=%v", calls, err)
+		}
+		if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
+			t.Fatalf("malformed manifest changed target: %v, %v", entries, err)
+		}
+	})
+	for i := 1; i <= 2; i++ {
+		if err := configureSelectedWorkload([]byte(mountedManifest), release, target, setup); err != nil {
+			t.Fatal(err)
+		}
+		var native struct {
+			Hooks map[string][]struct{ Hooks []struct{ Command string } }
+		}
+		data, err := os.ReadFile(config)
+		if err != nil || json.Unmarshal(data, &native) != nil {
+			t.Fatalf("read merged hooks: %s, %v", data, err)
+		}
+		stop := native.Hooks["Stop"]
+		if calls != i || len(stop) != 2 || len(stop[0].Hooks) != 1 || len(stop[1].Hooks) != 1 ||
+			stop[0].Hooks[0].Command != "hindsight-retain" || !strings.Contains(stop[1].Hooks[0].Command, "hooks/link.mjs") {
+			t.Fatalf("setup calls=%d, merged Stop hooks: %s", calls, data)
+		}
+	}
+	missing := strings.Replace(mountedManifest, "hooks/link.mjs", "hooks/missing", 1)
+	if err := configureSelectedWorkload([]byte(missing), release, target, setup); err == nil || calls != 2 {
+		t.Fatalf("invalid handler allowed setup side effects: calls=%d, err=%v", calls, err)
+	}
+}
+
+func TestLegacyReleaseRetiresOnlyOwnedPluginPolicy(t *testing.T) {
+	target := t.TempDir()
+	if err := os.Chmod(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(target, "etc/claude-code/managed-settings.d")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	policy := filepath.Join(dir, "50-cellbox-plugins.json")
+	operator := filepath.Join(dir, "90-operator.json")
+	for _, file := range []string{policy, operator} {
+		if err := os.WriteFile(file, []byte("{}"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	failure := errors.New("fixture setup failed")
+	if err := configureSelectedWorkload(nil, "", target, func() error { return failure }); !errors.Is(err, failure) {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(policy); err != nil {
+		t.Fatal("failed setup retired the previous policy")
+	}
+	if err := configureSelectedWorkload(nil, "", target, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(policy); !os.IsNotExist(err) {
+		t.Fatalf("stale plugin policy: %v", err)
+	}
+	if _, err := os.Stat(operator); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGuestConfiguresReadOnlyMountedRelease(t *testing.T) {
+	// Run the real "/" target and mount checks in a private, rootless Guest
+	// filesystem. The parent creates and cleans up the entire fixture.
+	const child = "CELLBOX_TEST_MOUNTED_MANIFEST"
+	revision := strings.Repeat("d", 64)
+	release := "/releases/versions/" + revision
+	badRelease := "/releases/versions/" + strings.Repeat("e", 64)
+	if os.Getenv(child) == "" {
+		scratch := t.TempDir()
+		for selected, manifest := range map[string]string{release: mountedManifest, badRelease: duplicateKindManifest} {
+			for file, content := range map[string]string{"agent.yaml": manifest, "hooks/link.mjs": "", "bin/node": "", "launch": ""} {
+				path := filepath.Join(scratch, selected, file)
+				if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+					t.Fatal(err)
+				}
+				mode := os.FileMode(0644)
+				if file == "bin/node" || file == "launch" {
+					mode = 0755
+				}
+				if err := os.WriteFile(path, []byte(content), mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		cmd := exec.Command(os.Args[0], "-test.run=^TestGuestConfiguresReadOnlyMountedRelease$")
+		cmd.Dir = scratch
+		cmd.Env = append(os.Environ(), child+"=1")
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
+			UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Geteuid(), Size: 1}},
+			GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getegid(), Size: 1}},
+		}
+		out, err := cmd.CombinedOutput()
+		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENOSYS) {
+			t.Skipf("private user/mount namespaces unavailable: %v", err)
+		}
+		if err != nil {
+			t.Fatalf("private Guest: %v\n%s", err, out)
+		}
+		return
+	}
+	if err := unix.Mount("", "/", "", unix.MS_PRIVATE|unix.MS_REC, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Chroot("."); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir("/"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := guestapi.Config{Command: []string{release + "/launch"}, Env: map[string]string{guestapi.WorkloadReleasesEnv: "/releases"}}
+	if err := setupWorkload("", cfg); !errors.Is(err, errWritableRelease) {
+		t.Fatalf("writable release passed Guest verification: %v", err)
+	}
+	if err := unix.Mount("/releases", "/releases", "", unix.MS_BIND, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mount("", "/releases", "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := setupWorkload("", cfg); err != nil {
+		t.Fatal(err)
+	}
+	path := "/etc/codex/hooks.json"
+	data, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(data), "'"+release+"/bin/node' '"+release+"/hooks/link.mjs'") {
+		t.Fatalf("Guest native config: %s, %v", data, err)
+	}
+	bad := cfg
+	bad.Command = []string{badRelease + "/launch"}
+	var mount unix.Statfs_t
+	if err := unix.Statfs(badRelease+"/agent.yaml", &mount); err != nil || mount.Flags&unix.ST_RDONLY == 0 {
+		t.Fatalf("malformed fixture must be on the read-only mount: flags=%#x err=%v", mount.Flags, err)
+	}
+	proc, err := startWorkload("/no-child-should-run", bad)
+	var parseErr *yaml.TypeError
+	if proc != nil || !errors.As(err, &parseErr) {
+		t.Fatalf("malformed verified release reached launch: process=%v, error=%v", proc, err)
 	}
 }

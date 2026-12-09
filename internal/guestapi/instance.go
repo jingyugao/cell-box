@@ -48,6 +48,29 @@ func WithoutInstanceID(args []string) []string {
 	return args
 }
 
+// WarmComparisonArgs treats the routing marker and Guest staging flag as
+// compatible. The checkpoint and restore ticket still use the original argv.
+func WarmComparisonArgs(args []string) []string {
+	normalized := WithoutInstanceID(args)
+	// The container spec holds just the serve arguments, while an OCI bundle
+	// also includes the executable. Match the Guest's flags in either form.
+	offset := 0
+	if len(args) == 5 && args[0] == Binary {
+		offset = 1
+	}
+	flags := args[offset:]
+	if len(flags) != 4 || flags[0] != "serve" {
+		return normalized
+	}
+	if flags[1] == "--config-base64" && flags[3] == "--staged" {
+		return normalized[:len(normalized)-1]
+	}
+	if flags[1] == "--staged" && flags[2] == "--config-base64" {
+		return append(append([]string(nil), normalized[:offset+1]...), normalized[offset+2:]...)
+	}
+	return normalized
+}
+
 func decodeInstanceConfig(encoded string) (Config, error) {
 	var config Config
 	data, err := base64.StdEncoding.DecodeString(encoded)

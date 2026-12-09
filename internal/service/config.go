@@ -12,6 +12,8 @@ import (
 	"path"
 	"regexp"
 	"strings"
+
+	"github.com/google/go-containerregistry/pkg/name"
 )
 
 var validName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$`)
@@ -146,6 +148,23 @@ func (c *Config) Validate() error {
 		}
 		if p.Guest.Env[guestapi.WorkloadReleasesEnv] != "" && p.SharedReadOnlyHostPath == "" {
 			return fmt.Errorf("workload releases require the shared read-only mount")
+		}
+		if p.HarnessHostPath != "" && (p.Provider != "resumable-k8s-pod" || !api.ValidHarnessMount(p.SharedReadOnlyHostPath, p.HarnessHostPath) || p.Guest.Env[guestapi.WorkloadReleasesEnv] != api.SharedMountPath+"/harness") {
+			return fmt.Errorf("profile %s requires a separate protected Harness directory and a shared selection directory", p.ID)
+		}
+		if p.HarnessRepository != "" {
+			repository, err := name.NewRepository(p.HarnessRepository, name.StrictValidation)
+			if err != nil {
+				return fmt.Errorf("profile %s harnessRepository must be a fully qualified registry repository", p.ID)
+			}
+			root := p.Guest.Env[guestapi.WorkloadReleasesEnv]
+			if !strings.HasPrefix(root, api.SharedMountPath+"/") || path.Clean(root) != root || p.SharedReadOnlyHostPath == "" {
+				return fmt.Errorf("profile %s harnessRepository requires a workload release directory in the shared mount", p.ID)
+			}
+			p.HarnessRepository = repository.Name()
+		}
+		if p.Guest.HarnessRevision != "" {
+			return fmt.Errorf("profile %s harnessRevision must be set on a template revision", p.ID)
 		}
 		if p.SharedReadOnlyHostPath != "" {
 			if (p.Provider != "resumable-k8s-pod" && p.Provider != "local-runsc") || !path.IsAbs(p.SharedReadOnlyHostPath) ||

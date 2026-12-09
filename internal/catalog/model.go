@@ -37,6 +37,8 @@ type Revision struct {
 	Image             string    `json:"image"`
 	BuildCommand      string    `json:"buildCommand,omitempty"`
 	RunCommand        string    `json:"runCommand,omitempty"`
+	HarnessImage      string    `json:"harnessImage,omitempty"`
+	HarnessRevision   string    `json:"harnessRevision,omitempty"`
 	Platform          string    `json:"platform"`
 	CPU               float64   `json:"cpu"`
 	MemoryMiB         int64     `json:"memoryMiB"`
@@ -49,13 +51,15 @@ type Revision struct {
 }
 
 type BuildRequest struct {
-	UserVersion  string `json:"userVersion"`
-	BaseImage    string `json:"baseImage"`
-	ProfileID    string `json:"profileId"`
-	BuildCommand string `json:"buildCommand,omitempty"`
-	RunCommand   string `json:"runCommand,omitempty"`
-	Platform     string `json:"platform,omitempty"`
-	WarmSlots    *int   `json:"warmSlots,omitempty"`
+	UserVersion     string `json:"userVersion"`
+	BaseImage       string `json:"baseImage"`
+	ProfileID       string `json:"profileId"`
+	BuildCommand    string `json:"buildCommand,omitempty"`
+	RunCommand      string `json:"runCommand,omitempty"`
+	HarnessImage    string `json:"harnessImage,omitempty"`
+	HarnessRevision string `json:"harnessRevision,omitempty"`
+	Platform        string `json:"platform,omitempty"`
+	WarmSlots       *int   `json:"warmSlots,omitempty"`
 }
 
 type Profile struct {
@@ -80,6 +84,11 @@ type BuildResult struct {
 	WorkingDir        string
 }
 
+type FinalizedProfile struct {
+	Snapshot        json.RawMessage
+	HarnessRevision string
+}
+
 type Builder interface {
 	Build(context.Context, BuildInput, io.Writer, func(string) error) (BuildResult, error)
 }
@@ -94,7 +103,7 @@ type Config struct {
 	Dir              string
 	DB               *sql.DB // Optional borrowed connection; the caller owns its lifetime and SQLite configuration.
 	ResolveProfile   func(client, id string) (Profile, error)
-	FinalizeProfile  func(Profile, BuildResult) (json.RawMessage, error)
+	FinalizeProfile  func(context.Context, string, BuildInput, BuildResult) (FinalizedProfile, error)
 	ImageBuild       image.BuildKitOptions
 	InsecureRegistry string
 	Builder          Builder // Optional injection; the default uses the configured BuildKit.

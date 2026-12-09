@@ -86,6 +86,34 @@ func TestWarmSlotContainerTakesTheClaimingBoxsArguments(t *testing.T) {
 	}
 }
 
+func TestWarmSlotRestoresOriginalStagedAndDirectArguments(t *testing.T) {
+	direct := guestArgv(t, "guest-direct", nil)
+	staged := append(guestArgv(t, "guest-staged", nil), "--staged")
+	for name, pair := range map[string][2][]string{
+		"staged checkpoint": {direct, staged},
+		"direct checkpoint": {staged, direct},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := writeBundle(t, pair[0])
+			if err := setBundleGuestArgv(dir, pair[1]); err != nil {
+				t.Fatal(err)
+			}
+			if args, _ := bundleSpec(t, dir); !reflect.DeepEqual(args, pair[1]) {
+				t.Fatal("bundle did not receive the complete checkpoint argv")
+			}
+		})
+	}
+	for _, different := range [][]string{
+		append(guestArgv(t, "guest-staged", nil), "--staged=false"),
+		append(guestArgv(t, "guest-staged", nil), "--", "--staged"),
+		append(guestArgv(t, "guest-staged", map[string]string{"TOOL": "other"}), "--staged"),
+	} {
+		if err := setBundleGuestArgv(writeBundle(t, direct), different); err == nil {
+			t.Fatal("an undeclared Guest argv difference was accepted")
+		}
+	}
+}
+
 // Boxes created before the marker existed have none; a slot built from a newer
 // Box must still be usable by them.
 func TestBoxWithoutAMarkerCanClaimASlotBuiltFromOneWithAMarker(t *testing.T) {

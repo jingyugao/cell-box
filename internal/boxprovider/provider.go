@@ -31,6 +31,7 @@ type Spec struct {
 	Namespace              string
 	GuestBinaryHostPath    string
 	SharedReadOnlyHostPath string
+	HarnessHostPath        string
 	DebugReadOnlyHostPath  string
 	DebugReadWriteHostPath string
 	PersistentHome         bool

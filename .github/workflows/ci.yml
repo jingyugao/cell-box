@@ -22,4 +22,19 @@ jobs:
             go.sum
             sdk/go/go.mod
       - name: make check
-        run: make check
+        run: |
+          export GOTMPDIR
+          GOTMPDIR=$(mktemp -d "$RUNNER_TEMP/cellbox-go.XXXXXXXX")
+          profile="$GOTMPDIR/guest-test.apparmor"
+          if [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || true)" == 1 ]]; then
+            # The mounted-release fixture uses a private user and mount namespace.
+            cat > "$profile" <<EOF
+          abi <abi/4.0>,
+          profile cellbox-guest-test "$GOTMPDIR/go-build*/b*/guest.test" flags=(default_allow) {
+            userns,
+          }
+          EOF
+            sudo apparmor_parser -a "$profile"
+            trap 'sudo apparmor_parser -R "$profile"' EXIT
+          fi
+          GOFLAGS=-v make check

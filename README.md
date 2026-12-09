@@ -31,8 +31,17 @@ With a warm-pool hit, a suspended sandbox with 1 GB of memory is running again i
 - **Suspend and resume** a sandbox on the same node, with process memory preserved.
 - Keep state in **persistent HOME volumes**, with backups and exports, and move a stopped sandbox's workspace into a new one with **archives** (needs S3-compatible storage).
 - Drive everything from the [REST API](api/openapi.yaml) or the [Go SDK](docs/go-sdk.md); trace requests with OpenTelemetry.
+- Deploy Agent workloads through a versioned `agent.yaml` contract, using the built-in Codex and Claude Code drivers to validate immutable runtime packages, materialize native configuration and start the selected agents.
 
 The Kubernetes provider supports all of this. A Docker provider offers only create, query, commands, files, service proxying and destroy; everything else returns `UNSUPPORTED_CAPABILITY`.
+
+## Agent deployment boundary
+
+Cellbox is a **general-purpose Agent deployment platform**, while products such as CoCell provide Agent building, orchestration, projects, sessions and business policy.
+
+Cellbox owns the deployment-time contract, runtime-package verification, native Codex / Claude Code configuration and process startup. It deliberately does **not** manage tasks, conversations, projects, Skills or Marketplace business semantics. Product-specific instructions, Skills, Plugins and Hooks are packaged as extensions by the product's Agent builder; adding them does not require changing a Cellbox driver.
+
+The two built-in drivers are part of the platform. A new Agent runtime needs an explicit driver, but new business extensions do not. Agent lifecycle behavior beyond deployment, including multi-binding hot replacement, is evolving separately and should not be inferred from the base Sandbox guarantees.
 
 ## How it works
 

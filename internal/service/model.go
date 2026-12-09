@@ -29,8 +29,11 @@ type Profile struct {
 	NodeName               string   `json:"nodeName,omitempty"`
 	Namespace              string   `json:"namespace,omitempty"`
 	SharedReadOnlyHostPath string   `json:"sharedReadOnlyHostPath,omitempty"`
-	DebugReadOnlyHostPath  string   `json:"debugReadOnlyHostPath,omitempty"`
-	DebugReadWriteHostPath string   `json:"debugReadWriteHostPath,omitempty"`
+	HarnessHostPath        string   `json:"harnessHostPath,omitempty"`
+	// HarnessRepository is the operator-controlled source for Harness images.
+	HarnessRepository      string `json:"harnessRepository,omitempty"`
+	DebugReadOnlyHostPath  string `json:"debugReadOnlyHostPath,omitempty"`
+	DebugReadWriteHostPath string `json:"debugReadWriteHostPath,omitempty"`
 	// PersistentHome records the immutable storage layout, not an operator
 	// switch. Config validation enables it for new resumable and local-runsc
 	// Boxes; old stored profiles retain false. The initially empty HOME hides
@@ -101,6 +104,7 @@ type Box struct {
 	RevisionID      string       `json:"revisionId"`
 	TemplateName    string       `json:"templateName"`
 	TemplateVersion string       `json:"templateVersion"`
+	HarnessRevision string       `json:"harnessRevision,omitempty"`
 	ID              string       `json:"id"`
 	OwnerKey        string       `json:"ownerKey"`
 	ProfileID       string       `json:"profileId"`

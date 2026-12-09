@@ -7,6 +7,7 @@ import (
 	"debug/elf"
 	"encoding/base64"
 	"errors"
+	"regexp"
 )
 
 const ProtocolVersion = "2"
@@ -17,6 +18,10 @@ const PlatformReleasesEnv = "CELLBOX_PLATFORM_RELEASES"
 const ReleaseToolsEnv = "CELLBOX_RELEASE_TOOLS"
 const WorkloadReleasesEnv = "CELLBOX_WORKLOAD_RELEASES"
 const WorkloadSetupEnv = "CELLBOX_WORKLOAD_SETUP"
+
+var releaseDigestPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
+
+func ValidReleaseDigest(value string) bool { return releaseDigestPattern.MatchString(value) }
 
 // GuestUpdateKey decodes the operator's base64 DER SubjectPublicKeyInfo.
 func GuestUpdateKey(encoded string) (ed25519.PublicKey, error) {

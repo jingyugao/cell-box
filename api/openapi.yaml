@@ -92,6 +92,8 @@ components:
         image: {type: string, description: Final immutable image digest.}
         buildCommand: {type: string}
         runCommand: {type: string}
+        harnessImage: {type: string, description: Immutable registry image used to install the Harness release.}
+        harnessRevision: {type: string, pattern: '^[0-9a-f]{64}$', description: Immutable mounted Harness release selected by this template revision.}
         platform: {type: string}
         cpu: {type: number, minimum: 0, description: Configured CPU limit; zero means no limit.}
         memoryMiB: {type: integer, minimum: 0, description: Configured memory limit in MiB; zero means no limit.}
@@ -277,6 +279,10 @@ components:
           type: string
         resourceVersion:
           type: integer
+        harnessRevision:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: Harness release pinned for this Box by its template revision.
         observedAt:
           description: Time of the latest runtime observation. Omitted means no runtime observation has completed yet.
           format: date-time
@@ -657,6 +663,25 @@ components:
       - uid
       - gid
       type: object
+    HarnessRelease:
+      type: object
+      required: [image, harnessRevision, profileId, importedAt, templates]
+      properties:
+        image: {type: string}
+        harnessRevision: {type: string, description: SHA-256 of the installed Harness archive}
+        profileId: {type: string}
+        importedAt: {type: string, format: date-time}
+        templates:
+          type: array
+          items:
+            type: object
+            required: [templateId, templateName, revisionId, version, status]
+            properties:
+              templateId: {type: string}
+              templateName: {type: string}
+              revisionId: {type: string}
+              version: {type: string}
+              status: {type: string}
     Operation:
       description: An accepted runtime operation or a template build. Interrupted work after restart is reported failed with UNKNOWN_OUTCOME and is not rerun.
       oneOf:
@@ -1546,7 +1571,7 @@ paths:
   /v1/boxes/{id}/workload:
     put:
       operationId: updateBoxWorkload
-      description: Start the selected mounted revision as the Box workload. An already running matching revision is reused.
+      description: Start the selected mounted revision as the Box workload. An already running matching revision is reused. A Box with a pinned Harness rejects a different revision.
       parameters:
       - in: path
         name: id
@@ -2032,6 +2057,52 @@ paths:
         default:
           $ref: '#/components/responses/Error'
       summary: List configured profiles without authentication
+  /v1/harness-releases:
+    get:
+      operationId: listHarnessReleases
+      summary: List imported Harness images and template revisions pinned to their contents
+      parameters:
+      - in: query
+        name: profileId
+        required: true
+        schema: {type: string}
+      responses:
+        "200":
+          description: Harness catalog for the requested runtime profile
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [profileId, repository, releases]
+                properties:
+                  profileId: {type: string}
+                  repository: {type: string}
+                  releases:
+                    type: array
+                    items: {$ref: '#/components/schemas/HarnessRelease'}
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: importHarnessRelease
+      summary: Install a Harness image from the profile's trusted repository
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [profileId, image]
+              properties:
+                profileId: {type: string}
+                image: {type: string, pattern: '@sha256:[a-f0-9]{64}$'}
+      responses:
+        "202":
+          description: Harness import operation
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RuntimeOperation'}
+        default:
+          $ref: '#/components/responses/Error'
   /v1/templates:
     get:
       operationId: listTemplates
@@ -2181,6 +2252,8 @@ paths:
                 profileId: {type: string, minLength: 1}
                 buildCommand: {type: string, maxLength: 65536}
                 runCommand: {type: string, maxLength: 65536, description: One literal docker run command parsed using the existing image run-command contract.}
+                harnessImage: {type: string, description: Immutable repository@sha256 reference within the profile's trusted harnessRepository. Installs the Harness into the shared mount and pins its bundle digest. Mutually exclusive with harnessRevision.}
+                harnessRevision: {type: string, pattern: '^[0-9a-f]{64}$', description: Selects the launch entry in an already published release. Use either harnessRevision or harnessImage on a mounted Guest or local-runsc profile.}
                 platform: {type: string}
                 warmSlots: {type: integer, minimum: 0, maximum: 1024}
       responses:

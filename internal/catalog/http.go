@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jingyugao/cell-box/internal/guestapi"
 	"github.com/jingyugao/cell-box/internal/image"
 )
 
@@ -322,6 +323,17 @@ func (m *Manager) submitBuild(r *http.Request) (any, int, error) {
 	if !versionPattern.MatchString(in.UserVersion) || in.ProfileID == "" || len(in.BaseImage) > 2048 || len(in.RunCommand) > 65536 || (in.WarmSlots != nil && !slots(*in.WarmSlots)) {
 		return nil, 0, failure("INVALID_REQUEST", "Valid userVersion, baseImage and profileId are required")
 	}
+	if in.HarnessRevision != "" && !guestapi.ValidReleaseDigest(in.HarnessRevision) {
+		return nil, 0, failure("INVALID_REQUEST", "harnessRevision must be a lowercase SHA-256 digest")
+	}
+	if in.HarnessImage != "" {
+		if in.HarnessRevision != "" {
+			return nil, 0, failure("INVALID_REQUEST", "Specify harnessImage or harnessRevision, not both")
+		}
+		if _, err := image.ParseRegistryDigest(in.HarnessImage, m.config.InsecureRegistry); err != nil {
+			return nil, 0, failure("INVALID_REQUEST", "harnessImage must be an immutable repository@sha256:digest image")
+		}
+	}
 	if _, err := image.ParseRegistryReference(in.BaseImage, m.config.InsecureRegistry); err != nil {
 		return nil, 0, failure("INVALID_REQUEST", err.Error())
 	}
@@ -359,6 +371,9 @@ func (m *Manager) submitBuild(r *http.Request) (any, int, error) {
 	}
 	localRunsc := profileUsesLocalRunsc(profile.Snapshot)
 	mountedGuest := profileUsesMountedGuest(profile.Snapshot)
+	if (in.HarnessRevision != "" || in.HarnessImage != "") && !mountedGuest && !localRunsc {
+		return nil, 0, failure("UNSUPPORTED_CAPABILITY", "Harness releases require a mounted Guest or local-runsc profile")
+	}
 	if mountedGuest && in.BuildCommand != "" {
 		return nil, 0, failure("INVALID_REQUEST", "Mounted Guest profiles import immutable source images and do not accept buildCommand")
 	}

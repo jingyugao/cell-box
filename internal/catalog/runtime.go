@@ -18,6 +18,9 @@ type RevisionRecord struct {
 func (m *Manager) RuntimeRevisions(ctx context.Context) ([]RevisionRecord, error) {
 	return m.runtimeRevisions(ctx, "", nil)
 }
+func (m *Manager) ClientRuntimeRevisions(ctx context.Context, client string) ([]RevisionRecord, error) {
+	return m.runtimeRevisions(ctx, " WHERE client_id=?", []any{client})
+}
 func (m *Manager) TemplateRuntimeRevisions(ctx context.Context, client, id string) ([]RevisionRecord, error) {
 	return m.runtimeRevisions(ctx, " WHERE client_id=? AND template_id=?", []any{client, id})
 }

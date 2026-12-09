@@ -204,7 +204,7 @@ func (m *guestManager) reconcile() error {
 	}
 	raw, err := io.ReadAll(io.LimitReader(file, 4097))
 	file.Close()
-	if err != nil || len(raw) > 4096 || json.Unmarshal(raw, &manifest) != nil || !revisionPattern.MatchString(manifest.SHA256) ||
+	if err != nil || len(raw) > 4096 || json.Unmarshal(raw, &manifest) != nil || !guestapi.ValidReleaseDigest(manifest.SHA256) ||
 		!ed25519.Verify(m.key, []byte(workerABI+":"+manifest.SHA256), manifest.Signature) {
 		return errors.New("invalid signed Guest release")
 	}

@@ -144,7 +144,7 @@ func testWarmResumeImmediate(t *testing.T) {
 			Labels: map[string]string{"cellbox.jingyugao.github.io/managed": "true", "cellbox.jingyugao.github.io/box-id": "local"}},
 		Spec: api.Spec{NodeName: "node", DesiredState: "Suspended", TransitionID: "before-resume",
 			Container: core.Container{Name: "server", Image: "image:local", ImagePullPolicy: core.PullNever}},
-		Status: api.Status{Phase: "Suspended", ObservedTransitionID: "before-resume", Snapshot: "checkpoint-7", Cycle: 7}}
+		Status: api.Status{Phase: "Suspended", ObservedTransitionID: "before-resume", Snapshot: "checkpoint-7", Cycle: 7, Since: meta.Now()}}
 	w.Status.SpecHash = fingerprint(w)
 	warm := warmExecutionPod(w, "warm-local")
 	warm.UID = types.UID("warm-pod-uid")
@@ -271,7 +271,7 @@ func testWarmResumeRestartWhileRestoring(t *testing.T) {
 			Labels: map[string]string{"cellbox.jingyugao.github.io/managed": "true", "cellbox.jingyugao.github.io/box-id": "restart"}},
 		Spec: api.Spec{NodeName: "node", DesiredState: "Suspended", TransitionID: "before-resume",
 			Container: core.Container{Name: "server", Image: "image:local", ImagePullPolicy: core.PullNever}},
-		Status: api.Status{Phase: "Suspended", ObservedTransitionID: "before-resume", Snapshot: "checkpoint-7", Cycle: 7}}
+		Status: api.Status{Phase: "Suspended", ObservedTransitionID: "before-resume", Snapshot: "checkpoint-7", Cycle: 7, Since: meta.Now()}}
 	w.Status.SpecHash = fingerprint(w)
 	warm := warmExecutionPod(w, "warm-restart")
 	warm.UID = types.UID("warm-restart-uid")

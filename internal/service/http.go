@@ -102,6 +102,7 @@ func (s *Service) Handler() http.Handler {
 	if s.catalog != nil {
 		s.catalog.Register(mux, clientID)
 		s.registerTemplateRuntime(mux)
+		s.registerHarnessReleases(mux)
 	}
 	mux.HandleFunc("POST /v1/boxes", func(w http.ResponseWriter, r *http.Request) {
 		var input createRequest

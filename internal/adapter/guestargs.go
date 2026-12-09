@@ -13,9 +13,8 @@ import (
 
 // setBundleGuestArgv gives a warm slot's pre-created Guest container the command
 // line of the Box that claimed it. The slot was built from another Box with the
-// same runtime profile, so the only legitimate difference is the instance
-// marker; gVisor refuses to restore a container whose arguments differ from the
-// checkpoint's. Anything else that differs is refused rather than rewritten.
+// same runtime profile. The instance marker and staging flag may differ, but
+// gVisor requires the original arguments saved in the checkpoint.
 func setBundleGuestArgv(bundle string, want []string) error {
 	if len(want) == 0 {
 		return nil // Tickets written before this field existed.
@@ -46,8 +45,8 @@ func setBundleGuestArgv(bundle string, want []string) error {
 	if slices.Equal(have, want) {
 		return nil
 	}
-	if !slices.Equal(guestapi.WithoutInstanceID(have), guestapi.WithoutInstanceID(want)) {
-		return fmt.Errorf("refusing restore: Guest arguments differ beyond the instance marker")
+	if !slices.Equal(guestapi.WarmComparisonArgs(have), guestapi.WarmComparisonArgs(want)) {
+		return fmt.Errorf("refusing restore: Guest arguments differ beyond the instance marker and staging flag")
 	}
 	if process["args"], err = json.Marshal(want); err != nil {
 		return err
