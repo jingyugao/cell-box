@@ -50,6 +50,7 @@ type Service struct {
 	wg           sync.WaitGroup
 	mu           sync.Mutex
 	admissions   keyedLocks
+	workloads    keyedLocks
 	observerMu   sync.Mutex
 	runtimeFeeds map[string]*runtimeFeed
 	streams      map[string]activeStream
@@ -164,6 +165,12 @@ func NewContext(parent context.Context, config Config, providers map[string]boxp
 		store.Close()
 		return nil, err
 	}
+	if err := s.recoverWorkloads(ctx); err != nil {
+		cancel()
+		s.catalog.Close()
+		store.Close()
+		return nil, err
+	}
 	if err := s.pruneMetadata(time.Now().UTC()); err != nil {
 		cancel()
 		s.catalog.Close()
@@ -239,6 +246,7 @@ func profileCapabilities(p Profile) Capabilities {
 		c.MountedGuest = p.GuestBinaryHostPath != ""
 		c.SharedDirectory = p.SharedReadOnlyHostPath != ""
 		c.WorkloadReleases = c.SharedDirectory && p.Guest.Env[guestapi.WorkloadReleasesEnv] != ""
+		c.WorkloadHotSwitch = c.WorkloadReleases && p.WorkloadHotSwitch
 		c.MountedWorkloadSetup = c.WorkloadReleases && p.Guest.Env[guestapi.WorkloadSetupEnv] == "true"
 		c.PlatformReleases = c.WorkloadReleases && p.Guest.Env[guestapi.PlatformReleasesEnv] != ""
 		c.MountedReleaseTools = c.WorkloadReleases && p.AutoTrustImportedImages && p.Guest.Env[guestapi.ReleaseToolsEnv] != ""

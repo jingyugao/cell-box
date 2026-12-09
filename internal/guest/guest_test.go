@@ -821,6 +821,35 @@ func TestPinnedHarnessIgnoresMutableWorkloadSelection(t *testing.T) {
 	}
 }
 
+func TestHotSwitchSelectorUsesPinUntilControlPlanePublishes(t *testing.T) {
+	root := t.TempDir()
+	pinned, active := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	for _, revision := range []string{pinned, active} {
+		entry := filepath.Join(root, "versions", revision, "launch")
+		if err := os.MkdirAll(filepath.Dir(entry), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(entry, []byte("#!/bin/sh\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &Server{boxID: "box-one", cfg: guestapi.Config{Command: []string{guestapi.Binary, "mounted-workload"}, HarnessRevision: pinned, WorkloadHotSwitch: true, Env: map[string]string{guestapi.WorkloadReleasesEnv: root}}}
+	_, revision, _, err := s.selectedWorkload()
+	if err != nil || revision != pinned {
+		t.Fatalf("initial revision %q: %v", revision, err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "boxes"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "boxes", "box-one"), []byte(active+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, revision, _, err = s.selectedWorkload()
+	if err != nil || revision != active || s.cfg.HarnessRevision != pinned {
+		t.Fatalf("selector revision %q: %v", revision, err)
+	}
+}
+
 const mountedManifest = `apiVersion: agents.cellbox.io/v1alpha1
 kind: AgentConfiguration
 metadata: {name: mounted}

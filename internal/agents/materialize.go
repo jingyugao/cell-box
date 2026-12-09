@@ -133,6 +133,17 @@ func checkAgentExecute(f *os.File, info os.FileInfo) error {
 // ValidateRelease checks all executable inputs before a legacy setup entry is
 // allowed to change managed settings. Materialize also performs this preflight.
 func ValidateRelease(m agentconfig.Manifest, releaseRoot string) error {
+	return validateRelease(m, releaseRoot, false)
+}
+
+// ValidateMountedRelease performs the same checks for a host-published release
+// that the runtime will expose to the Guest through a read-only mount. The
+// control plane must own the host directory and its publication.
+func ValidateMountedRelease(m agentconfig.Manifest, releaseRoot string) error {
+	return validateRelease(m, releaseRoot, true)
+}
+
+func validateRelease(m agentconfig.Manifest, releaseRoot string, mountedReadOnly bool) error {
 	if err := m.Validate(); err != nil {
 		return err
 	}
@@ -183,7 +194,7 @@ func ValidateRelease(m agentconfig.Manifest, releaseRoot string) error {
 		}
 		f.Close()
 		// Published Harness images use 0644/0755 on a read-only mount.
-		if mode&0200 != 0 && fs.Flags&unix.ST_RDONLY == 0 {
+		if mode&0200 != 0 && fs.Flags&unix.ST_RDONLY == 0 && !mountedReadOnly {
 			return fmt.Errorf("release entry %s is writable", path)
 		}
 		if path == "bin/node" && mode&0111 == 0 {
@@ -191,7 +202,7 @@ func ValidateRelease(m agentconfig.Manifest, releaseRoot string) error {
 		}
 	}
 	if c := m.Spec.Agents.ClaudeCode; c != nil {
-		return validateReleasedPlugins(root, c.Plugins, fs.Flags&unix.ST_RDONLY != 0)
+		return validateReleasedPlugins(root, c.Plugins, fs.Flags&unix.ST_RDONLY != 0 || mountedReadOnly)
 	}
 	return nil
 }

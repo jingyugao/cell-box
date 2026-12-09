@@ -38,8 +38,11 @@ func (s *Server) selectedWorkload() (guestapi.Config, string, bool, error) {
 		return cfg, "", false, errors.New("invalid workload Box ID")
 	}
 	revision := cfg.HarnessRevision
-	if revision == "" {
+	if revision == "" || cfg.WorkloadHotSwitch {
 		b, err := os.ReadFile(filepath.Join(root, "boxes", id))
+		if errors.Is(err, os.ErrNotExist) && cfg.WorkloadHotSwitch && revision != "" {
+			b, err = []byte(revision), nil
+		}
 		if errors.Is(err, os.ErrNotExist) && cfg.Env[guestapi.ReleaseToolsEnv] != "" {
 			b, err = os.ReadFile(filepath.Join(root, "current"))
 		}

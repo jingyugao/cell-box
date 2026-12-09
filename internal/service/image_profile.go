@@ -36,6 +36,7 @@ func (s *Service) finalizeImageProfile(ctx context.Context, client string, in ca
 			revision = release.HarnessRevision
 		}
 		p.Guest.HarnessRevision = revision
+		p.Guest.WorkloadHotSwitch = p.WorkloadHotSwitch
 		p.Guest.Command = []string{guestapi.Binary, "mounted-workload"}
 	}
 	snapshot, err := json.Marshal(p)

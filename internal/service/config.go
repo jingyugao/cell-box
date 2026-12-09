@@ -152,6 +152,9 @@ func (c *Config) Validate() error {
 		if p.HarnessHostPath != "" && (p.Provider != "resumable-k8s-pod" || !api.ValidHarnessMount(p.SharedReadOnlyHostPath, p.HarnessHostPath) || p.Guest.Env[guestapi.WorkloadReleasesEnv] != api.SharedMountPath+"/harness") {
 			return fmt.Errorf("profile %s requires a separate protected Harness directory and a shared selection directory", p.ID)
 		}
+		if p.WorkloadHotSwitch && (!profileCapabilities(*p).WorkloadReleases || !strings.HasPrefix(p.Guest.Env[guestapi.WorkloadReleasesEnv], api.SharedMountPath+"/") || path.Clean(p.Guest.Env[guestapi.WorkloadReleasesEnv]) != p.Guest.Env[guestapi.WorkloadReleasesEnv]) {
+			return fmt.Errorf("profile %s workloadHotSwitch requires a mounted workload release directory", p.ID)
+		}
 		if p.HarnessRepository != "" {
 			repository, err := name.NewRepository(p.HarnessRepository, name.StrictValidation)
 			if err != nil {

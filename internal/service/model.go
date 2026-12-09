@@ -31,7 +31,9 @@ type Profile struct {
 	SharedReadOnlyHostPath string   `json:"sharedReadOnlyHostPath,omitempty"`
 	HarnessHostPath        string   `json:"harnessHostPath,omitempty"`
 	// HarnessRepository is the operator-controlled source for Harness images.
-	HarnessRepository      string `json:"harnessRepository,omitempty"`
+	HarnessRepository string `json:"harnessRepository,omitempty"`
+	// WorkloadHotSwitch explicitly admits the control-plane workload protocol.
+	WorkloadHotSwitch      bool   `json:"workloadHotSwitch,omitempty"`
 	DebugReadOnlyHostPath  string `json:"debugReadOnlyHostPath,omitempty"`
 	DebugReadWriteHostPath string `json:"debugReadWriteHostPath,omitempty"`
 	// PersistentHome records the immutable storage layout, not an operator
@@ -91,6 +93,7 @@ type Capabilities struct {
 	MountedWorkloadSetup bool   `json:"mountedWorkloadSetup,omitempty"`
 	MountedReleaseTools  bool   `json:"mountedReleaseTools,omitempty"`
 	WorkloadReleases     bool   `json:"workloadReleases,omitempty"`
+	WorkloadHotSwitch    bool   `json:"workloadHotSwitch,omitempty"`
 	SharedDirectory      bool   `json:"sharedDirectory,omitempty"`
 	MountedToolRuntime   bool   `json:"mountedToolRuntime,omitempty"`
 	MountedDebugHome     bool   `json:"mountedDebugHome,omitempty"`

@@ -44,6 +44,22 @@ components:
         denied, 404 missing or not owned, 409 conflict/busy/stale generation, 410 expired result or operation, 422
         unsupported, 502 runtime failure, 504 timeout, or UNKNOWN_OUTCOME when an accepted operation has no confirmed result.'
   schemas:
+    WorkloadStatus:
+      type: object
+      required: [desiredRevision, activeRevision, previousRevision, state, requestId, error]
+      properties:
+        desiredRevision: {type: string, description: Requested revision, or the initial pin before any request.}
+        activeRevision: {type: string, description: Committed active selector; initially the template pin.}
+        previousRevision: {type: string}
+        state: {type: string, enum: [idle, switching, ready, rolling_back, failed]}
+        requestId: {type: string}
+        error:
+          nullable: true
+          type: object
+          required: [code, message]
+          properties:
+            code: {type: string}
+            message: {type: string}
     Template:
       additionalProperties: false
       description: Client-owned template family. Revisions contain immutable build configuration.
@@ -434,6 +450,9 @@ components:
           description: Independent per-Box platform tools on the shared read-only mount.
         workloadReleases:
           type: boolean
+        workloadHotSwitch:
+          type: boolean
+          description: Profile explicitly admits the workload control protocol; Guest ready and process rollback are not yet available.
         sharedDirectory:
           type: boolean
           description: A profile-owned shared directory is mounted read-only at /var/lib/cellbox/shared.
@@ -1569,14 +1588,26 @@ paths:
         default:
           $ref: '#/components/responses/Error'
   /v1/boxes/{id}/workload:
+    get:
+      operationId: getBoxWorkload
+      description: >-
+        Read persisted control-plane status. activeRevision is the initial template pin or the last committed active selection; idle does not assert Guest readiness. With requestId, return that operation even after a newer request. Use this after a timeout or lost response; 404 means no durable intent was found at the time of the query. switching and rolling_back are nonterminal. ready requires explicit Guest readiness. failed includes an error; no process rollback is promised by this version.
+      parameters:
+      - {in: path, name: id, required: true, schema: {type: string}}
+      - {in: query, name: requestId, schema: {type: string, pattern: '^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$'}}
+      responses:
+        "200":
+          description: Persisted workload status
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkloadStatus'}
+        default: {$ref: '#/components/responses/Error'}
     put:
       operationId: updateBoxWorkload
-      description: Start the selected mounted revision as the Box workload. An already running matching revision is reused. A Box with a pinned Harness rejects a different revision.
+      description: >-
+        Legacy requests containing only revision retain their original 204 behavior. For the control protocol supply revision, expectedRevision, and requestId together. expectedRevision compares to activeRevision. A requestId can be retried with the same target and returns its persisted result, even after a later operation; reusing it for another target returns 409. Conflicting expectedRevision or an operation in progress returns 409. Only explicitly enabled mounted profiles with a pinned initial revision and v1alpha2 candidate admit the control protocol. In this version no Guest switch is attempted: accepted operations settle as failed with GUEST_READY_UNAVAILABLE, and the old active selector remains selected. A response timeout does not imply failure; query GET with requestId.
       parameters:
-      - in: path
-        name: id
-        required: true
-        schema: { type: string }
+      - {in: path, name: id, required: true, schema: {type: string}}
       requestBody:
         required: true
         content:
@@ -1586,11 +1617,22 @@ paths:
               required: [revision]
               additionalProperties: false
               properties:
-                revision: { type: string, pattern: '^[0-9a-f]{64}$' }
+                revision: {type: string, pattern: '^[0-9a-f]{64}$'}
+                expectedRevision: {type: string, pattern: '^[0-9a-f]{64}$'}
+                requestId: {type: string, pattern: '^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$'}
       responses:
-        "204": { description: Workload process started or already running }
-        default:
-          $ref: '#/components/responses/Error'
+        "200":
+          description: Existing requestId and target; current status of that request
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkloadStatus'}
+        "202":
+          description: Intent persisted; inspect returned state and poll GET if nonterminal
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkloadStatus'}
+        "204": {description: Legacy workload request started or reused}
+        default: {$ref: '#/components/responses/Error'}
   /v1/boxes/{id}/execs:
     post:
       description: result.execId identifies the execution. Outcome may be unknown
