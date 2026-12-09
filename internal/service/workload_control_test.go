@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -63,7 +62,7 @@ func TestWorkloadControlCASAndIdempotency(t *testing.T) {
 	if result.State != "failed" || result.ActiveRevision != active || result.DesiredRevision != target || result.Error == nil || result.Error.Code != "GUEST_READY_UNAVAILABLE" {
 		t.Fatalf("result %+v", result)
 	}
-	selector, err := os.ReadFile(filepath.Join(b.Profile.SharedReadOnlyHostPath, ".cellbox-workload", "boxes", b.Box.ID))
+	selector, err := os.ReadFile(filepath.Join(f.config.DataDir, "workload-selectors", "boxes", b.Box.ID))
 	if err != nil || string(selector) != active+"\n" {
 		t.Fatalf("selector %q: %v", selector, err)
 	}
@@ -87,7 +86,7 @@ func TestWorkloadControlCASAndIdempotency(t *testing.T) {
 	request["expectedRevision"] = active
 	request["revision"] = strings.Repeat("d", 64)
 	status, body = f.call(t, "PUT", url, testClientToken, "", request)
-	wantStatus(t, status, 400, body)
+	wantStatus(t, status, 202, body)
 	f.reopen(t)
 	status, body = f.call(t, "GET", url+"?requestId=req-1", testClientToken, "", nil)
 	wantStatus(t, status, 200, body)
@@ -118,7 +117,7 @@ func TestWorkloadRecoveryAtDurablePoints(t *testing.T) {
 				other = active
 			}
 			if state != "switching-no-selector" {
-				if err := publishWorkloadSelector(b, other); err != nil {
+				if err := f.service.publishWorkloadSelector(b, other); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -133,7 +132,7 @@ func TestWorkloadRecoveryAtDurablePoints(t *testing.T) {
 			} else if got.State != state {
 				t.Fatalf("got %+v", got)
 			}
-			data, err := os.ReadFile(filepath.Join(b.Profile.SharedReadOnlyHostPath, ".cellbox-workload", "boxes", b.Box.ID))
+			data, err := os.ReadFile(filepath.Join(f.config.DataDir, "workload-selectors", "boxes", b.Box.ID))
 			if err != nil || string(data) != selected+"\n" {
 				t.Fatalf("selector %q %v", data, err)
 			}
@@ -167,7 +166,7 @@ func TestWorkloadConcurrentIdempotencyAndSelectorAtomicity(t *testing.T) {
 	if accepted != 1 {
 		t.Fatalf("accepted %d operations", accepted)
 	}
-	file := filepath.Join(b.Profile.SharedReadOnlyHostPath, ".cellbox-workload", "boxes", b.Box.ID)
+	file := filepath.Join(f.config.DataDir, "workload-selectors", "boxes", b.Box.ID)
 	done := make(chan struct{})
 	errs := make(chan error, 1)
 	go func() {
@@ -177,7 +176,7 @@ func TestWorkloadConcurrentIdempotencyAndSelectorAtomicity(t *testing.T) {
 			if i%2 == 0 {
 				rev = target
 			}
-			if err := publishWorkloadSelector(b, rev); err != nil {
+			if err := f.service.publishWorkloadSelector(b, rev); err != nil {
 				errs <- err
 				return
 			}
@@ -223,35 +222,17 @@ func TestWorkloadControlRejectsUnavailableCapabilityAndBusy(t *testing.T) {
 	wantStatus(t, status, 409, body)
 }
 
-func TestWorkloadCandidateValidationPrecedesIntent(t *testing.T) {
+func TestWorkloadDoesNotReadCandidateOnHost(t *testing.T) {
 	f, b, active, target := workloadFixture(t)
-	url := "/v1/boxes/" + b.Box.ID + "/workload"
-	manifest := filepath.Join(b.Profile.SharedReadOnlyHostPath, "harness", "versions", target, "agent.yaml")
-	request := map[string]string{"revision": target, "expectedRevision": active, "requestId": "invalid"}
-	for _, data := range []string{
-		"apiVersion: agents.cellbox.io/v1alpha1\nkind: AgentConfiguration\nmetadata: {name: legacy}\nspec: {agents: {codex: {}}}\n",
-		"apiVersion: agents.cellbox.io/v1alpha2\nkind: AgentConfiguration\nmetadata: {name: candidate}\nspec: {cmd: [bin/missing]}\n",
-	} {
-		if err := os.Chmod(manifest, 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(manifest, []byte(data), 0644); err != nil {
-			t.Fatal(err)
-		}
-		status, body := f.call(t, "PUT", url, testClientToken, "", request)
-		wantStatus(t, status, 400, body)
-		status, body = f.call(t, "GET", url+"?requestId=invalid", testClientToken, "", nil)
-		wantStatus(t, status, 404, body)
-		if _, err := os.Stat(filepath.Join(b.Profile.SharedReadOnlyHostPath, ".cellbox-workload", "boxes", b.Box.ID)); !os.IsNotExist(err) {
-			t.Fatalf("candidate changed selector: %v", err)
-		}
-	}
-	// Host publication files may be owner-writable: the Guest's mount is read-only.
-	if err := os.WriteFile(manifest, []byte("apiVersion: agents.cellbox.io/v1alpha2\nkind: AgentConfiguration\nmetadata: {name: candidate}\nspec: {}\n"), 0644); err != nil {
+	if err := os.RemoveAll(b.Profile.SharedReadOnlyHostPath); err != nil {
 		t.Fatal(err)
 	}
-	status, body := f.call(t, "PUT", url, testClientToken, "", request)
-	wantStatus(t, status, 202, body)
+	code, body := f.call(t, "PUT", "/v1/boxes/"+b.Box.ID+"/workload", testClientToken, "", map[string]string{"revision": target, "expectedRevision": active, "requestId": "no-host-access"})
+	wantStatus(t, code, 202, body)
+	got := decodeResponse[workloadStatus](t, body)
+	if got.State != "failed" || got.ActiveRevision != active || got.Error == nil || got.Error.Code != "GUEST_READY_UNAVAILABLE" {
+		t.Fatalf("unexpected state: %+v", got)
+	}
 }
 
 func TestWorkloadRecoveryMigratesPinAndRemovesOrphans(t *testing.T) {
@@ -261,6 +242,13 @@ func TestWorkloadRecoveryMigratesPinAndRemovesOrphans(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(legacy, []byte(target), 0644); err != nil {
+		t.Fatal(err)
+	}
+	oldControl := filepath.Join(b.Profile.SharedReadOnlyHostPath, ".cellbox-workload", "boxes", b.Box.ID)
+	if err := os.MkdirAll(filepath.Dir(oldControl), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oldControl, []byte(target), 0644); err != nil {
 		t.Fatal(err)
 	}
 	orphan := b
@@ -275,7 +263,7 @@ func TestWorkloadRecoveryMigratesPinAndRemovesOrphans(t *testing.T) {
 	if err != nil || got.ActiveRevision != active || got.State != "idle" {
 		t.Fatalf("migrated status %+v: %v", got, err)
 	}
-	data, err := os.ReadFile(filepath.Join(b.Profile.SharedReadOnlyHostPath, ".cellbox-workload", "boxes", b.Box.ID))
+	data, err := os.ReadFile(filepath.Join(f.config.DataDir, "workload-selectors", "boxes", b.Box.ID))
 	if err != nil || string(data) != active+"\n" {
 		t.Fatalf("selector %q: %v", data, err)
 	}
@@ -368,25 +356,11 @@ func TestWorkloadControlRejectsPresentEmptyFields(t *testing.T) {
 	}
 }
 
-func TestWorkloadHostAccessValidation(t *testing.T) {
-	_, b, _, _ := workloadFixture(t)
-	if err := validateWorkloadAccess(b.Profile); err != nil {
-		t.Fatal(err)
-	}
-	b.Profile.HarnessHostPath = filepath.Join(t.TempDir(), "missing")
-	if err := validateWorkloadAccess(b.Profile); err == nil {
-		t.Fatal("missing release path accepted")
-	}
-	b.Profile.SharedReadOnlyHostPath = filepath.Join(t.TempDir(), "missing")
-	if err := validateWorkloadAccess(b.Profile); err == nil {
-		t.Fatal("missing selector path accepted")
-	}
-}
-
-func TestHotSwitchProfileRequiresAccessiblePathsAtStartup(t *testing.T) {
+func TestHotSwitchStartsWithoutReleaseOrSelectorDirectory(t *testing.T) {
 	f, b, _, _ := workloadFixture(t)
 	p := b.Profile
 	p.Image = "example.invalid/agent@sha256:" + strings.Repeat("a", 64)
+	p.SharedReadOnlyHostPath = filepath.Join(t.TempDir(), "missing")
 	cfg := f.config
 	cfg.DataDir = t.TempDir()
 	cfg.Profiles = []Profile{p}
@@ -395,36 +369,77 @@ func TestHotSwitchProfileRequiresAccessiblePathsAtStartup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := os.Stat(filepath.Join(cfg.DataDir, "workload-selectors")); err != nil {
+		t.Fatal(err)
+	}
 	if err := svc.Close(); err != nil {
 		t.Fatal(err)
 	}
-	cfg.Profiles[0].SharedReadOnlyHostPath = filepath.Join(t.TempDir(), "missing")
-	_, err = New(cfg, providers)
-	if err == nil || !strings.Contains(err.Error(), "workloadHotSwitch host paths inaccessible") {
-		t.Fatalf("unexpected startup result: %v", err)
-	}
-}
-
-func TestWorkloadHostAccessRequiresHelmDeclaredMounts(t *testing.T) {
-	_, b, _, _ := workloadFixture(t)
-	t.Setenv("CELLBOX_WORKLOAD_HOST_PATHS", "[]")
-	if err := validateWorkloadAccess(b.Profile); err == nil {
-		t.Fatal("undeclared path accepted")
-	}
-	t.Setenv("CELLBOX_WORKLOAD_HOST_PATHS", "[")
-	if err := validateWorkloadAccess(b.Profile); err == nil {
-		t.Fatal("invalid mount list accepted")
-	}
-	data, err := json.Marshal([]string{b.Profile.SharedReadOnlyHostPath})
+	svc, err = New(cfg, providers)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("CELLBOX_WORKLOAD_HOST_PATHS", string(data))
-	if err := validateWorkloadAccess(b.Profile); err != nil {
+	if err := svc.Close(); err != nil {
 		t.Fatal(err)
 	}
-	b.Profile.HarnessHostPath = b.Profile.SharedReadOnlyHostPath + "/harness"
-	if err := validateWorkloadAccess(b.Profile); err == nil {
-		t.Fatal("undeclared separate harness path accepted")
+	for _, rw := range []string{cfg.DataDir, filepath.Join(cfg.DataDir, "workload-selectors"), filepath.Dir(cfg.DataDir), "/unrelated"} {
+		cfg.Profiles[0].DebugReadWriteHostPath = rw
+		if _, err = New(cfg, providers); err == nil || !strings.Contains(err.Error(), "writable debug") {
+			t.Fatalf("debug %s accepted: %v", rw, err)
+		}
+	}
+}
+
+func TestKubernetesSelectorInitializesAndRecoversInNodeBase(t *testing.T) {
+	f, b, active, _ := workloadFixture(t)
+	p := b.Profile
+	p.Provider, p.NodeName, p.Namespace = "resumable-k8s-pod", "node-one", "cellbox"
+	p.Image = "example.invalid/agent@sha256:" + strings.Repeat("a", 64)
+	p.SharedReadOnlyHostPath = filepath.Join(t.TempDir(), "missing")
+	cfg := f.config
+	cfg.DataDir, cfg.NodeBase, cfg.Profiles = t.TempDir(), t.TempDir(), []Profile{p}
+	providers := map[string]boxprovider.Provider{p.Provider: f.provider}
+	svc, err := New(cfg, providers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(cfg.NodeBase, "workload-selectors")
+	if _, err := os.Stat(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.DataDir, "workload-selectors")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected metadata selector directory: %v", err)
+	}
+	b.Profile = p
+	if err := svc.store.Write(context.Background(), func(tx *storeTx) error { return tx.PutBox(b) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(root); err != nil {
+		t.Fatal(err)
+	}
+	svc, err = New(cfg, providers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	data, err := os.ReadFile(filepath.Join(root, "boxes", b.Box.ID))
+	if err != nil || string(data) != active+"\n" {
+		t.Fatalf("recovered selector %q: %v", data, err)
+	}
+}
+
+func TestHotSwitchRejectsVolumeMountsCoveringSelector(t *testing.T) {
+	f, b, _, _ := workloadFixture(t)
+	b.Profile.PersistentHome = true
+	for _, destination := range []string{"/var/lib/cellbox", api.WorkloadSelectorMountPath, api.WorkloadSelectorMountPath + "/boxes"} {
+		err := f.service.store.Write(context.Background(), func(tx *storeTx) error {
+			return f.service.admitBoxMounts(tx, &b, []Mount{{VolumeID: "volume-one", MountPath: destination}}, "")
+		})
+		if err == nil || !strings.Contains(err.Error(), "overlaps the workload selector") {
+			t.Fatalf("mount %q: %v", destination, err)
+		}
 	}
 }

@@ -208,6 +208,7 @@ func (p *Provider) configure(ctx context.Context, r record) error {
 		readOnly       bool
 	}{
 		{r.Spec.SharedReadOnlyHostPath, api.SharedMountPath, true},
+		{r.Spec.WorkloadSelectorHostPath, api.WorkloadSelectorMountPath, true},
 		{r.Spec.DebugReadOnlyHostPath, "/home/debug", true},
 		{r.Spec.DebugReadWriteHostPath, "/home/debug", false},
 	} {

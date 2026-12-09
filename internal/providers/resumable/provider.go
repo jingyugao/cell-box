@@ -127,6 +127,9 @@ func buildWanted(spec boxprovider.Spec) (*api.ResumablePod, error) {
 			return nil, errors.New("mounts must not be empty when specified")
 		}
 		for i, mount := range spec.Mounts {
+			if spec.Config.WorkloadHotSwitch && api.WorkloadSelectorMountConflict(mount.MountPath) {
+				return nil, fmt.Errorf("mount %d overlaps the workload selector", i)
+			}
 			if _, err := homevolume.Path(homevolume.DefaultBase, mount.UID); err != nil {
 				return nil, fmt.Errorf("mount %d UID: %w", i, err)
 			}
@@ -151,6 +154,9 @@ func buildWanted(spec boxprovider.Spec) (*api.ResumablePod, error) {
 	if host := spec.DebugReadOnlyHostPath; host != "" &&
 		(!path.IsAbs(host) || path.Clean(host) != host || host == "/" || len(host) > 4096 || strings.ContainsAny(host, "\x00\r\n")) {
 		return nil, errors.New("debug read-only host path must be a clean absolute directory path other than /")
+	}
+	if spec.Config.WorkloadHotSwitch && spec.DebugReadWriteHostPath != "" {
+		return nil, errors.New("workloadHotSwitch does not allow writable debug host paths")
 	}
 	if host := spec.DebugReadWriteHostPath; host != "" &&
 		(spec.DebugReadOnlyHostPath != "" || !path.IsAbs(host) || path.Clean(host) != host || host == "/" || len(host) > 4096 || strings.ContainsAny(host, "\x00\r\n")) {
@@ -207,7 +213,7 @@ func buildWanted(spec boxprovider.Spec) (*api.ResumablePod, error) {
 		TypeMeta:   meta.TypeMeta{APIVersion: api.GroupVersion.String(), Kind: api.Kind},
 		ObjectMeta: meta.ObjectMeta{Name: crname, Namespace: spec.Namespace, Labels: map[string]string{managedLabel: "true", boxLabel: spec.BoxID}},
 		Spec: api.Spec{NodeName: spec.NodeName, DesiredState: "Running", Container: container,
-			GuestBinaryHostPath: spec.GuestBinaryHostPath, SharedReadOnlyHostPath: spec.SharedReadOnlyHostPath, HarnessHostPath: spec.HarnessHostPath, DebugReadOnlyHostPath: spec.DebugReadOnlyHostPath,
+			WorkloadHotSwitch: spec.Config.WorkloadHotSwitch, GuestBinaryHostPath: spec.GuestBinaryHostPath, SharedReadOnlyHostPath: spec.SharedReadOnlyHostPath, HarnessHostPath: spec.HarnessHostPath, DebugReadOnlyHostPath: spec.DebugReadOnlyHostPath,
 			DebugReadWriteHostPath: spec.DebugReadWriteHostPath, PersistentHome: spec.PersistentHome, HomeVolumeUID: spec.HomeVolumeUID, Mounts: append([]api.VolumeMount(nil), spec.Mounts...),
 			ServicePorts: servicePorts},
 	}
@@ -267,7 +273,7 @@ func (p *Provider) Create(ctx context.Context, spec boxprovider.Spec) (boxprovid
 }
 
 func matchExisting(actual, wanted *api.ResumablePod) error {
-	if actual.UID == "" || actual.DeletionTimestamp != nil || actual.Labels[managedLabel] != "true" || actual.Labels[boxLabel] != wanted.Labels[boxLabel] || actual.Annotations[inventory.Annotation] != wanted.Annotations[inventory.Annotation] || actual.Annotations[api.GuestIdentityAnnotation] != wanted.Annotations[api.GuestIdentityAnnotation] || actual.Labels[inventory.ClientLabel] != wanted.Labels[inventory.ClientLabel] || actual.Spec.NodeName != wanted.Spec.NodeName || actual.Spec.GuestBinaryHostPath != wanted.Spec.GuestBinaryHostPath || actual.Spec.SharedReadOnlyHostPath != wanted.Spec.SharedReadOnlyHostPath || actual.Spec.HarnessHostPath != wanted.Spec.HarnessHostPath || actual.Spec.DebugReadOnlyHostPath != wanted.Spec.DebugReadOnlyHostPath || actual.Spec.DebugReadWriteHostPath != wanted.Spec.DebugReadWriteHostPath || actual.Spec.PersistentHome != wanted.Spec.PersistentHome || actual.Spec.HomeVolumeUID != wanted.Spec.HomeVolumeUID || !apiequality.Semantic.DeepEqual(actual.Spec.Mounts, wanted.Spec.Mounts) || !apiequality.Semantic.DeepEqual(actual.Spec.Container, wanted.Spec.Container) || !apiequality.Semantic.DeepEqual(actual.Spec.ServicePorts, wanted.Spec.ServicePorts) {
+	if actual.UID == "" || actual.DeletionTimestamp != nil || actual.Labels[managedLabel] != "true" || actual.Labels[boxLabel] != wanted.Labels[boxLabel] || actual.Annotations[inventory.Annotation] != wanted.Annotations[inventory.Annotation] || actual.Annotations[api.GuestIdentityAnnotation] != wanted.Annotations[api.GuestIdentityAnnotation] || actual.Labels[inventory.ClientLabel] != wanted.Labels[inventory.ClientLabel] || actual.Spec.NodeName != wanted.Spec.NodeName || actual.Spec.WorkloadHotSwitch != wanted.Spec.WorkloadHotSwitch || actual.Spec.GuestBinaryHostPath != wanted.Spec.GuestBinaryHostPath || actual.Spec.SharedReadOnlyHostPath != wanted.Spec.SharedReadOnlyHostPath || actual.Spec.HarnessHostPath != wanted.Spec.HarnessHostPath || actual.Spec.DebugReadOnlyHostPath != wanted.Spec.DebugReadOnlyHostPath || actual.Spec.DebugReadWriteHostPath != wanted.Spec.DebugReadWriteHostPath || actual.Spec.PersistentHome != wanted.Spec.PersistentHome || actual.Spec.HomeVolumeUID != wanted.Spec.HomeVolumeUID || !apiequality.Semantic.DeepEqual(actual.Spec.Mounts, wanted.Spec.Mounts) || !apiequality.Semantic.DeepEqual(actual.Spec.Container, wanted.Spec.Container) || !apiequality.Semantic.DeepEqual(actual.Spec.ServicePorts, wanted.Spec.ServicePorts) {
 		return fmt.Errorf("ResumablePod %s already exists with different ownership or immutable profile", actual.Name)
 	}
 	return nil

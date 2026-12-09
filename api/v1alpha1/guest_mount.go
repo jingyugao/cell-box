@@ -24,3 +24,8 @@ func ValidHarnessMount(shared, harness string) bool {
 		len(harness) <= 4096 && !strings.ContainsAny(harness, "\x00\r\n") &&
 		harness != shared && !strings.HasPrefix(harness, shared+"/") && !strings.HasPrefix(shared, harness+"/")
 }
+
+// WorkloadSelectorMountConflict prevents another mount from hiding any part of the selector.
+func WorkloadSelectorMountConflict(destination string) bool {
+	return destination == WorkloadSelectorMountPath || strings.HasPrefix(destination, WorkloadSelectorMountPath+"/") || strings.HasPrefix(WorkloadSelectorMountPath, destination+"/")
+}

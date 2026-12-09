@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	api "github.com/jingyugao/cell-box/api/v1alpha1"
 	"github.com/jingyugao/cell-box/internal/boxprovider"
 	"github.com/jingyugao/cell-box/internal/guestapi"
 	"github.com/jingyugao/cell-box/internal/homevolume"
@@ -255,10 +256,13 @@ func validate(s boxprovider.Spec) error {
 	if s.NodeName != "" || s.Namespace != "" {
 		return boxprovider.ErrUnsupported
 	}
-	for _, host := range []string{s.SharedReadOnlyHostPath, s.DebugReadOnlyHostPath, s.DebugReadWriteHostPath} {
+	for _, host := range []string{s.SharedReadOnlyHostPath, s.DebugReadOnlyHostPath, s.DebugReadWriteHostPath, s.WorkloadSelectorHostPath} {
 		if host != "" && (!filepath.IsAbs(host) || filepath.Clean(host) != host || host == "/" || strings.ContainsAny(host, "\x00\r\n")) {
 			return errors.New("invalid local host mount path")
 		}
+	}
+	if s.Config.WorkloadHotSwitch && (s.DebugReadWriteHostPath != "" || s.WorkloadSelectorHostPath == "") {
+		return errors.New("workloadHotSwitch requires a selector and no writable debug host path")
 	}
 	if s.DebugReadOnlyHostPath != "" && s.DebugReadWriteHostPath != "" {
 		return errors.New("local debug HOME cannot have both read-only and writable host mounts")
@@ -273,6 +277,9 @@ func validate(s boxprovider.Spec) error {
 		return errors.New("local persistent HOME requires an independent volume")
 	}
 	for _, mount := range s.Mounts {
+		if s.Config.WorkloadHotSwitch && api.WorkloadSelectorMountConflict(mount.MountPath) {
+			return errors.New("mount overlaps the workload selector")
+		}
 		if !identifier.MatchString(mount.UID) || !filepath.IsAbs(mount.MountPath) || filepath.Clean(mount.MountPath) != mount.MountPath || mount.MountPath == "/" {
 			return errors.New("invalid local volume mount")
 		}

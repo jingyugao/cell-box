@@ -74,6 +74,13 @@ func (s *Service) DesiredWarmTemplates(ctx context.Context) ([]boxprovider.WarmT
 			}
 			return nil, fmt.Errorf("revision %s targets an unavailable warm-pool location", r.Revision.ID)
 		}
+		if p.Guest.WorkloadHotSwitch {
+			dir, err := openSelectorRoot(s.selectorBase(p))
+			if err != nil {
+				return nil, fmt.Errorf("initialize warm workload selector directory: %w", err)
+			}
+			dir.Close()
+		}
 		out = append(out, boxprovider.WarmTemplate{ID: r.Revision.ID, Slots: effectiveWarmSlots(r.Revision), Spec: runtimeSpec(boxRecord{Box: Box{ID: r.Revision.ID}, ClientID: r.ClientID, Profile: p})})
 	}
 	return out, nil

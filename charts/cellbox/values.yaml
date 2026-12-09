@@ -67,9 +67,6 @@ api:
   # Additional container environment variables, e.g. HTTPS_PROXY and NO_PROXY.
   extraEnv: []
   nodeSelector: {}
-  # Host directories needed by workloadHotSwitch profiles, mounted at the same paths.
-  # Include sharedReadOnlyHostPath and any separate harnessHostPath, also for existing Secrets.
-  workloadHostPaths: []
   configSecret: cellbox-api-config
   # Set false to use the existing configSecret.
   manageSecrets: true

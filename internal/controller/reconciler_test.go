@@ -46,6 +46,61 @@ func TestMountedGuestBootstrapAffectsPodAndWarmPool(t *testing.T) {
 	}
 }
 
+func TestWorkloadSelectorMountAndDebugIsolation(t *testing.T) {
+	_, _, w := fixture(t)
+	oldHash := fingerprint(w)
+	w.Spec.SharedReadOnlyHostPath = "/srv/shared"
+	w.Spec.WorkloadHotSwitch = true
+	w.Status.SpecHash = ""
+	if fingerprint(w) == oldHash {
+		t.Fatal("hot capability must affect fingerprint")
+	}
+	if err := validate(w, "/srv/node"); err != nil {
+		t.Fatal(err)
+	}
+	volumes := hostVolumes(w, "/srv/node")
+	mounts := hostMounts(w)
+	var source, target bool
+	for _, v := range volumes {
+		if v.Name == "workload-selectors" {
+			source = v.HostPath != nil && v.HostPath.Path == "/srv/node/workload-selectors" && *v.HostPath.Type == core.HostPathDirectory
+		}
+	}
+	for _, m := range mounts {
+		if m.Name == "workload-selectors" {
+			target = m.MountPath == api.WorkloadSelectorMountPath && m.ReadOnly && m.SubPath == ""
+		}
+	}
+	if !source || !target {
+		t.Fatalf("selector mounts: %+v %+v", volumes, mounts)
+	}
+	pod := &core.Pod{Spec: core.PodSpec{Volumes: volumes, Containers: []core.Container{{VolumeMounts: mounts}}}}
+	if !admittedDebugMount(w, pod, "/srv/node") {
+		t.Fatal("expected admitted mounts")
+	}
+	for i := range pod.Spec.Containers[0].VolumeMounts {
+		if pod.Spec.Containers[0].VolumeMounts[i].Name == "workload-selectors" {
+			pod.Spec.Containers[0].VolumeMounts[i].ReadOnly = false
+		}
+	}
+	if admittedDebugMount(w, pod, "/srv/node") {
+		t.Fatal("admitted writable selector")
+	}
+	for _, destination := range []string{"/var/lib/cellbox", api.WorkloadSelectorMountPath, api.WorkloadSelectorMountPath + "/boxes"} {
+		w.Spec.Mounts = []api.VolumeMount{{UID: "volume-one", MountPath: destination}}
+		if err := validate(w, "/srv/node"); err == nil {
+			t.Fatalf("accepted selector-shadowing mount %s", destination)
+		}
+	}
+	w.Spec.Mounts = nil
+	for _, debug := range []string{"/srv/node", "/srv/node/workload-selectors", "/srv/node/workload-selectors/boxes", "/other"} {
+		w.Spec.DebugReadWriteHostPath = debug
+		if err := validate(w, "/srv/node"); err == nil {
+			t.Fatalf("accepted writable debug path %s", debug)
+		}
+	}
+}
+
 func TestSharedDirectoryMountAdmissionAndFingerprint(t *testing.T) {
 	_, _, w := fixture(t)
 	legacyHash := fingerprint(w)

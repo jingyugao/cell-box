@@ -48,6 +48,7 @@ type Profile struct {
 }
 type Config struct {
 	CatalogBuilder catalog.Builder `json:"-"`
+	NodeBase       string          `json:"-"`
 	// ClientID selects a data namespace; it is not an authenticated identity.
 	ClientID                  string               `json:"clientId,omitempty"`
 	ObjectStorage             objectstorage.Config `json:"objectStorage,omitempty"`

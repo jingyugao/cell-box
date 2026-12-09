@@ -27,7 +27,7 @@ func mountedWorkload(cfg guestapi.Config) bool {
 // The control plane owns both the per-Box selection and the immutable executables.
 // A release-native profile can boot directly from the published default.
 func (s *Server) selectedWorkload() (guestapi.Config, string, bool, error) {
-	return s.selectedWorkloadAt(filepath.Join(api.SharedMountPath, ".cellbox-workload", "boxes"))
+	return s.selectedWorkloadAt(filepath.Join(api.WorkloadSelectorMountPath, "boxes"))
 }
 
 func (s *Server) selectedWorkloadAt(selectorDir string) (guestapi.Config, string, bool, error) {

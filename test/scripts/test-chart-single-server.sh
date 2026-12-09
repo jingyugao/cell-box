@@ -100,9 +100,6 @@ expect_failure 'storage.hostPath must be a clean absolute path other than /' "${
 
 cat > "$tmp/workload-profile.yaml" <<'YAML'
 api:
-  workloadHostPaths:
-    - /srv/example/shared
-    - /srv/example/releases
   config:
     profiles:
       - id: hot
@@ -111,22 +108,10 @@ api:
         harnessHostPath: /srv/example/releases
 YAML
 helm template cellbox "$root/charts/cellbox" --namespace cellbox "${common[@]}" -f "$tmp/workload-profile.yaml" > "$tmp/workload.yaml"
-for dir in /srv/example/shared /srv/example/releases; do
-  grep -Fq "mountPath: \"$dir\"" "$tmp/workload.yaml"
-  grep -Fq "path: \"$dir\"" "$tmp/workload.yaml"
-done
-[[ $(grep -c 'name: workload-host-' "$tmp/workload.yaml") == 4 ]]
-grep -Fq 'name: CELLBOX_WORKLOAD_HOST_PATHS' "$tmp/workload.yaml"
-grep -Fq '\"/srv/example/shared\"' "$tmp/workload.yaml"
-expect_failure 'workloadHotSwitch requires sharedReadOnlyHostPath' "${common[@]}" -f "$tmp/workload-profile.yaml" --set api.workloadHostPaths[0]=/srv/other
-expect_failure 'workloadHotSwitch requires harnessHostPath' "${common[@]}" -f "$tmp/workload-profile.yaml" --set api.workloadHostPaths[1]=/srv/other
-expect_failure 'must be a clean absolute path' "${common[@]}" --set 'api.workloadHostPaths[0]=/srv/../bad'
-helm template cellbox "$root/charts/cellbox" --namespace cellbox "${common[@]}" --set api.manageSecrets=false --set 'api.workloadHostPaths[0]=/srv/example/shared' > "$tmp/workload-secret.yaml"
-grep -Fq 'mountPath: "/srv/example/shared"' "$tmp/workload-secret.yaml"
-
-# A profile may reuse an existing same-path host mount without duplicating it.
-helm template cellbox "$root/charts/cellbox" --namespace cellbox "${common[@]}" --set 'api.workloadHostPaths[0]=/var/lib/cellbox' > "$tmp/workload-existing.yaml"
-[[ $(grep -c 'mountPath: /var/lib/cellbox$' "$tmp/workload-existing.yaml") == 1 ]]
-! grep -q 'name: workload-host-0' "$tmp/workload-existing.yaml"
+! grep -q 'name: workload-host-' "$tmp/workload.yaml"
+! grep -q 'CELLBOX_WORKLOAD_HOST_PATHS' "$tmp/workload.yaml"
+grep -q 'mountPath: /var/lib/cellbox$' "$tmp/workload.yaml"
+helm template cellbox "$root/charts/cellbox" --namespace cellbox "${common[@]}" --set api.manageSecrets=false > "$tmp/workload-secret.yaml"
+! grep -q 'name: workload-host-' "$tmp/workload-secret.yaml"
 
 echo 'PASS: one node-pinned server deployment, shared persistent data path, BuildKit sidecar, and configuration guards'

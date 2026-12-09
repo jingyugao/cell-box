@@ -87,11 +87,6 @@ func NewContext(parent context.Context, config Config, providers map[string]boxp
 		return nil, err
 	}
 	for _, p := range config.Profiles {
-		if p.WorkloadHotSwitch {
-			if err := validateWorkloadAccess(p); err != nil {
-				return nil, fmt.Errorf("profile %s workloadHotSwitch host paths inaccessible: %w", p.ID, err)
-			}
-		}
 		if p.MountGuest && p.GuestBinaryHostPath == "" {
 			return nil, fmt.Errorf("profile %s has no published Guest bootstrap", p.ID)
 		}
@@ -869,7 +864,14 @@ func (s *Service) provision(ctx context.Context, id string) (Box, error) {
 		return Box{}, err
 	}
 	createStarted := time.Now()
-	handle, err := s.providers[b.Profile.Provider].Create(ctx, runtimeSpec(b))
+	spec := runtimeSpec(b)
+	if spec.Config.WorkloadHotSwitch && b.Profile.Provider == "local-runsc" {
+		spec.WorkloadSelectorHostPath, err = filepath.Abs(filepath.Join(s.selectorBase(b.Profile), "workload-selectors"))
+		if err != nil {
+			return Box{}, err
+		}
+	}
+	handle, err := s.providers[b.Profile.Provider].Create(ctx, spec)
 	runtimeTiming(id, "cellbox.create_runtime", createStarted, err)
 	if err != nil {
 		return Box{}, err

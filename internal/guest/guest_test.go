@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/jingyugao/cell-box/api/agentconfig"
+	api "github.com/jingyugao/cell-box/api/v1alpha1"
 	"github.com/jingyugao/cell-box/internal/agents"
 	"github.com/jingyugao/cell-box/internal/archivelimits"
 	"github.com/jingyugao/cell-box/internal/guestapi"
@@ -1182,7 +1183,7 @@ func TestReadOnlyReleaseActivateSwitchAndWorkerHandoff(t *testing.T) {
 		if err := os.Chmod(scratch, 0755); err != nil {
 			t.Fatal(err)
 		}
-		for _, dir := range []string{"bin", "workspace", "manager", "etc", "proc", "dev", strings.TrimPrefix(root, "/") + "/boxes"} {
+		for _, dir := range []string{"bin", "workspace", "manager", "etc", "proc", "dev", "selector-source/boxes", strings.TrimPrefix(api.WorkloadSelectorMountPath, "/"), strings.TrimPrefix(root, "/") + "/boxes"} {
 			if err := os.MkdirAll(filepath.Join(scratch, dir), 0755); err != nil {
 				t.Fatal(err)
 			}
@@ -1257,6 +1258,9 @@ func main() { if err := os.WriteFile("/workspace/started", []byte(fmt.Sprintf("%
 				}
 			}
 		}
+		if err := os.WriteFile(filepath.Join(scratch, "selector-source/boxes/box-1"), []byte(good), 0644); err != nil {
+			t.Fatal(err)
+		}
 		cmd := exec.Command(os.Args[0], "-test.run=^TestReadOnlyReleaseActivateSwitchAndWorkerHandoff$")
 		cmd.Dir = scratch
 		cmd.Env = append(os.Environ(), child+"=1")
@@ -1288,6 +1292,22 @@ func main() { if err := os.WriteFile("/workspace/started", []byte(fmt.Sprintf("%
 	}
 	if err := unix.Mount("", versions, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
 		t.Fatal(err)
+	}
+	if err := unix.Mount("/selector-source", api.WorkloadSelectorMountPath, "", unix.MS_BIND, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mount("", api.WorkloadSelectorMountPath, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(api.WorkloadSelectorMountPath, "boxes/box-1"), []byte(bad), 0644); !errors.Is(err, syscall.EROFS) {
+		t.Fatalf("selector mount must be read-only: %v", err)
+	}
+	if err := os.WriteFile(root+"/boxes/box-1", []byte(bad), 0644); err != nil {
+		t.Fatal(err)
+	}
+	selectorGuest := &Server{boxID: "box-1", cfg: guestapi.Config{Command: []string{guestapi.Binary, "mounted-workload"}, HarnessRevision: good, WorkloadHotSwitch: true, Env: map[string]string{guestapi.WorkloadReleasesEnv: root}}}
+	if _, selected, _, err := selectorGuest.selectedWorkload(); err != nil || selected != good {
+		t.Fatalf("actual Guest selector path: %q, %v", selected, err)
 	}
 	invalidDirs := []string{badDir}
 	if os.Getenv("CELLBOX_TEST_DIRECTORY_ACL") == "1" {

@@ -284,6 +284,9 @@ func (s *Service) admitBoxMounts(tx *storeTx, b *boxRecord, mounts []Mount, home
 		if !path.IsAbs(mount.MountPath) || path.Clean(mount.MountPath) != mount.MountPath || mount.MountPath == "/" || strings.IndexFunc(mount.MountPath, unicode.IsControl) >= 0 {
 			return apiError("INVALID_REQUEST", "mountPath must be a clean absolute directory path other than /")
 		}
+		if b.Profile.WorkloadHotSwitch && api.WorkloadSelectorMountConflict(mount.MountPath) {
+			return apiError("INVALID_REQUEST", "mountPath overlaps the workload selector")
+		}
 		// Preserve the caller's ordering and repeated/nested destinations. Those
 		// are runtime mount semantics, not an admission conflict policy.
 		v, exists := resolved[mount.VolumeID]

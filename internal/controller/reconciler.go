@@ -187,6 +187,10 @@ func hostVolumes(w *api.ResumablePod, nodeBases ...string) []core.Volume {
 		directory := core.HostPathDirectory
 		volumes = append(volumes, core.Volume{Name: mountVolumeName(mount, i), VolumeSource: core.VolumeSource{HostPath: &core.HostPathVolumeSource{Path: home, Type: &directory}}})
 	}
+	if w.Spec.WorkloadHotSwitch {
+		directory := core.HostPathDirectory
+		volumes = append(volumes, core.Volume{Name: "workload-selectors", VolumeSource: core.VolumeSource{HostPath: &core.HostPathVolumeSource{Path: path.Join(nodeBase, "workload-selectors"), Type: &directory}}})
+	}
 	if w.Spec.SharedReadOnlyHostPath != "" {
 		directory := core.HostPathDirectory
 		volumes = append(volumes, core.Volume{Name: "shared", VolumeSource: core.VolumeSource{HostPath: &core.HostPathVolumeSource{Path: w.Spec.SharedReadOnlyHostPath, Type: &directory}}})
@@ -204,6 +208,9 @@ func hostMounts(w *api.ResumablePod) []core.VolumeMount {
 	}
 	for i, mount := range workloadMounts(w) {
 		mounts = append(mounts, core.VolumeMount{Name: mountVolumeName(mount, i), MountPath: mount.MountPath, ReadOnly: mount.ReadOnly})
+	}
+	if w.Spec.WorkloadHotSwitch {
+		mounts = append(mounts, core.VolumeMount{Name: "workload-selectors", MountPath: api.WorkloadSelectorMountPath, ReadOnly: true})
 	}
 	if w.Spec.SharedReadOnlyHostPath != "" {
 		mounts = append(mounts, core.VolumeMount{Name: "shared", MountPath: api.SharedMountPath, ReadOnly: true})
@@ -244,6 +251,9 @@ func validate(w *api.ResumablePod, nodeBases ...string) error {
 	if len(nodeBases) != 0 && nodeBases[0] != "" {
 		nodeBase = nodeBases[0]
 	}
+	if w.Spec.WorkloadHotSwitch && w.Spec.DebugReadWriteHostPath != "" {
+		return fmt.Errorf("workloadHotSwitch does not allow writable debug host paths")
+	}
 	c := w.Spec.Container
 	if w.Spec.PersistentHome {
 		owner := string(w.UID)
@@ -261,6 +271,9 @@ func validate(w *api.ResumablePod, nodeBases ...string) error {
 			return fmt.Errorf("mounts must not be empty when specified")
 		}
 		for i, mount := range w.Spec.Mounts {
+			if w.Spec.WorkloadHotSwitch && api.WorkloadSelectorMountConflict(mount.MountPath) {
+				return fmt.Errorf("mount %d overlaps the workload selector", i)
+			}
 			if _, err := homevolume.Path(nodeBase, mount.UID); err != nil {
 				return fmt.Errorf("mount %d UID: %w", i, err)
 			}
