@@ -7,12 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	api "github.com/jingyugao/cell-box/api/v1alpha1"
+	"github.com/jingyugao/cell-box/internal/pathguard"
 	lifecycle "github.com/jingyugao/cell-box/internal/runtime"
 	"github.com/jingyugao/cell-box/internal/warmtemplates"
 	core "k8s.io/api/core/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"os"
+	"path/filepath"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -21,6 +24,12 @@ import (
 	"testing"
 	"time"
 )
+
+// Unit fixtures do not run in the Kubernetes host PID namespace.
+// The host-root check itself is covered by pathguard tests.
+func init() {
+	checkHostSelectorPaths = func(a, b, _ string) error { return pathguard.Disjoint(a, b) }
+}
 
 func TestMountedGuestBootstrapAffectsPodAndWarmPool(t *testing.T) {
 	_, _, w := fixture(t)
@@ -93,11 +102,27 @@ func TestWorkloadSelectorMountAndDebugIsolation(t *testing.T) {
 		}
 	}
 	w.Spec.Mounts = nil
-	for _, debug := range []string{"/srv/node", "/srv/node/workload-selectors", "/srv/node/workload-selectors/boxes", "/other"} {
+	for _, debug := range []string{"/srv/node", "/srv/node/workload-selectors", "/srv/node/workload-selectors/boxes"} {
 		w.Spec.DebugReadWriteHostPath = debug
 		if err := validate(w, "/srv/node"); err == nil {
 			t.Fatalf("accepted writable debug path %s", debug)
 		}
+	}
+	w.Spec.DebugReadWriteHostPath = "/srv/shared/runtime/debug-homes"
+	if err := validate(w, "/srv/node"); err != nil {
+		t.Fatal(err)
+	}
+	base := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(base, "workload-selectors"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(filepath.Join(base, "workload-selectors"), alias); err != nil {
+		t.Fatal(err)
+	}
+	w.Spec.DebugReadWriteHostPath = filepath.Join(alias, "future")
+	if err := validate(w, base); err == nil {
+		t.Fatal("accepted selector symlink alias")
 	}
 }
 

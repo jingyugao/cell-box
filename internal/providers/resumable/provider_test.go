@@ -65,9 +65,10 @@ func TestWorkloadSelectorSpecPropagation(t *testing.T) {
 		t.Fatal("reused Box with different hot capability")
 	}
 	spec.Config.WorkloadHotSwitch = true
-	spec.DebugReadWriteHostPath = "/srv/node"
-	if _, err := p.Create(ctx, spec); err == nil {
-		t.Fatal("accepted writable debug mount")
+	spec.BoxID = "box-with-debug"
+	spec.DebugReadWriteHostPath = "/srv/shared/runtime/debug-homes"
+	if _, err := p.Create(ctx, spec); err != nil {
+		t.Fatalf("rejected writable debug mount: %v", err)
 	}
 }
 

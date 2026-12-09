@@ -16,6 +16,7 @@ import (
 	api "github.com/jingyugao/cell-box/api/v1alpha1"
 	"github.com/jingyugao/cell-box/internal/boxprovider"
 	"github.com/jingyugao/cell-box/internal/homevolume"
+	"github.com/jingyugao/cell-box/internal/pathguard"
 	"github.com/jingyugao/cell-box/internal/runtime"
 	"github.com/jingyugao/cell-box/internal/runtimecontrol"
 	"github.com/jingyugao/cell-box/internal/telemetry"
@@ -243,6 +244,9 @@ func admittedDebugMount(w *api.ResumablePod, p *core.Pod, nodeBases ...string) b
 	}
 	return reflect.DeepEqual(p.Spec.Volumes, wantVolumes) && reflect.DeepEqual(p.Spec.Containers[0].VolumeMounts, wantMounts)
 }
+
+var checkHostSelectorPaths = pathguard.HostDisjoint
+
 func validate(w *api.ResumablePod, nodeBases ...string) error {
 	if _, err := boxprovider.NormalizeWaitPorts(w.Spec.WaitPorts); err != nil {
 		return err
@@ -252,7 +256,9 @@ func validate(w *api.ResumablePod, nodeBases ...string) error {
 		nodeBase = nodeBases[0]
 	}
 	if w.Spec.WorkloadHotSwitch && w.Spec.DebugReadWriteHostPath != "" {
-		return fmt.Errorf("workloadHotSwitch does not allow writable debug host paths")
+		if err := checkHostSelectorPaths(w.Spec.DebugReadWriteHostPath, path.Join(nodeBase, "workload-selectors"), nodeBase); err != nil {
+			return fmt.Errorf("writable debug host path conflicts with workload selector: %w", err)
+		}
 	}
 	c := w.Spec.Container
 	if w.Spec.PersistentHome {

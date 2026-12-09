@@ -5,11 +5,14 @@ import (
 	"fmt"
 	api "github.com/jingyugao/cell-box/api/v1alpha1"
 	"github.com/jingyugao/cell-box/internal/guestapi"
+	"github.com/jingyugao/cell-box/internal/homevolume"
 	"github.com/jingyugao/cell-box/internal/image"
 	"github.com/jingyugao/cell-box/internal/objectstorage"
+	"github.com/jingyugao/cell-box/internal/pathguard"
 	"io"
 	"math"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -152,8 +155,8 @@ func (c *Config) Validate() error {
 		if p.HarnessHostPath != "" && (p.Provider != "resumable-k8s-pod" || !api.ValidHarnessMount(p.SharedReadOnlyHostPath, p.HarnessHostPath) || p.Guest.Env[guestapi.WorkloadReleasesEnv] != api.SharedMountPath+"/harness") {
 			return fmt.Errorf("profile %s requires a separate protected Harness directory and a shared selection directory", p.ID)
 		}
-		if p.WorkloadHotSwitch && p.DebugReadWriteHostPath != "" {
-			return fmt.Errorf("profile %s workloadHotSwitch does not allow writable debug host paths", p.ID)
+		if err := validateSelectorIsolation(*c, *p); err != nil {
+			return fmt.Errorf("profile %s: %w", p.ID, err)
 		}
 		if p.WorkloadHotSwitch && (!profileCapabilities(*p).WorkloadReleases || !strings.HasPrefix(p.Guest.Env[guestapi.WorkloadReleasesEnv], api.SharedMountPath+"/") || path.Clean(p.Guest.Env[guestapi.WorkloadReleasesEnv]) != p.Guest.Env[guestapi.WorkloadReleasesEnv]) {
 			return fmt.Errorf("profile %s workloadHotSwitch requires a mounted workload release directory", p.ID)
@@ -216,6 +219,33 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("agent must be non-root and distinct from debug; root debug requires UID/GID zero")
 		}
 
+	}
+	return nil
+}
+
+func selectorBase(c Config, p Profile) string {
+	if p.Provider == "resumable-k8s-pod" {
+		if c.NodeBase != "" {
+			return c.NodeBase
+		}
+		return homevolume.DefaultBase
+	}
+	return c.DataDir
+}
+
+var checkHostSelectorPaths = pathguard.HostDisjoint
+
+func validateSelectorIsolation(c Config, p Profile) error {
+	if !p.WorkloadHotSwitch || p.DebugReadWriteHostPath == "" {
+		return nil
+	}
+	base := selectorBase(c, p)
+	check := pathguard.Disjoint
+	if p.Provider == "resumable-k8s-pod" {
+		check = func(a, b string) error { return checkHostSelectorPaths(a, b, base) }
+	}
+	if err := check(p.DebugReadWriteHostPath, filepath.Join(base, "workload-selectors")); err != nil {
+		return fmt.Errorf("writable debug host path conflicts with workload selector: %w", err)
 	}
 	return nil
 }

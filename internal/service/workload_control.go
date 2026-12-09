@@ -10,7 +10,6 @@ import (
 	"syscall"
 
 	"github.com/jingyugao/cell-box/internal/guestapi"
-	"github.com/jingyugao/cell-box/internal/homevolume"
 	"golang.org/x/sys/unix"
 )
 
@@ -112,6 +111,10 @@ func (s *Service) switchWorkload(w http.ResponseWriter, r *http.Request, revisio
 		fail(w, apiError("UNSUPPORTED_CAPABILITY", "Box does not support pinned mounted workload hot switch"))
 		return
 	}
+	if err := validateSelectorIsolation(s.config, b.Profile); err != nil {
+		fail(w, apiError("UNSUPPORTED_CAPABILITY", "Writable debug path conflicts with workload selector"))
+		return
+	}
 	var status workloadStatus
 	// Check duplicates and CAS before doing filesystem work; serialize all writers
 	// for this Box through the lock and the durable database transaction.
@@ -180,6 +183,9 @@ func (s *Service) publishWorkloadSelector(b boxRecord, revision string) error {
 	if !validName.MatchString(b.Box.ID) || !guestapi.ValidReleaseDigest(revision) {
 		return errors.New("invalid selector")
 	}
+	if err := validateSelectorIsolation(s.config, b.Profile); err != nil {
+		return err
+	}
 	rootDir, err := openSelectorRoot(s.selectorBase(b.Profile))
 	if err != nil {
 		return err
@@ -229,13 +235,7 @@ func (s *Service) publishWorkloadSelector(b boxRecord, revision string) error {
 
 // Create missing selection directories on the host, syncing every parent entry.
 func (s *Service) selectorBase(p Profile) string {
-	if p.Provider == "resumable-k8s-pod" {
-		if s.config.NodeBase != "" {
-			return s.config.NodeBase
-		}
-		return homevolume.DefaultBase
-	}
-	return s.config.DataDir
+	return selectorBase(s.config, p)
 }
 
 // The base is an existing, controlled service mount, not a Release mount.
@@ -338,8 +338,8 @@ func (s *Service) recoverWorkloads(ctx context.Context) error {
 		if b.Box.Phase == "deleted" {
 			continue
 		}
-		if b.Profile.WorkloadHotSwitch && b.Profile.DebugReadWriteHostPath != "" {
-			return fmt.Errorf("recover profile %s: workloadHotSwitch does not allow writable debug host paths", b.Profile.ID)
+		if err := validateSelectorIsolation(s.config, b.Profile); err != nil {
+			return fmt.Errorf("recover profile %s: %w", b.Profile.ID, err)
 		}
 		if err = s.ensureWorkloadSelector(ctx, b); err != nil {
 			return err

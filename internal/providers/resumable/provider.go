@@ -155,9 +155,6 @@ func buildWanted(spec boxprovider.Spec) (*api.ResumablePod, error) {
 		(!path.IsAbs(host) || path.Clean(host) != host || host == "/" || len(host) > 4096 || strings.ContainsAny(host, "\x00\r\n")) {
 		return nil, errors.New("debug read-only host path must be a clean absolute directory path other than /")
 	}
-	if spec.Config.WorkloadHotSwitch && spec.DebugReadWriteHostPath != "" {
-		return nil, errors.New("workloadHotSwitch does not allow writable debug host paths")
-	}
 	if host := spec.DebugReadWriteHostPath; host != "" &&
 		(spec.DebugReadOnlyHostPath != "" || !path.IsAbs(host) || path.Clean(host) != host || host == "/" || len(host) > 4096 || strings.ContainsAny(host, "\x00\r\n")) {
 		return nil, errors.New("debug read-write host path must be a clean absolute directory path other than /")

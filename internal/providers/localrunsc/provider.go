@@ -27,6 +27,7 @@ import (
 	"github.com/jingyugao/cell-box/internal/homevolume"
 	"github.com/jingyugao/cell-box/internal/inventory"
 	"github.com/jingyugao/cell-box/internal/objectstorage"
+	"github.com/jingyugao/cell-box/internal/pathguard"
 	"golang.org/x/sys/unix"
 )
 
@@ -261,8 +262,15 @@ func validate(s boxprovider.Spec) error {
 			return errors.New("invalid local host mount path")
 		}
 	}
-	if s.Config.WorkloadHotSwitch && (s.DebugReadWriteHostPath != "" || s.WorkloadSelectorHostPath == "") {
-		return errors.New("workloadHotSwitch requires a selector and no writable debug host path")
+	if s.Config.WorkloadHotSwitch {
+		if s.WorkloadSelectorHostPath == "" {
+			return errors.New("workloadHotSwitch requires a selector")
+		}
+		if s.DebugReadWriteHostPath != "" {
+			if err := pathguard.Disjoint(s.DebugReadWriteHostPath, s.WorkloadSelectorHostPath); err != nil {
+				return fmt.Errorf("writable debug host path conflicts with workload selector: %w", err)
+			}
+		}
 	}
 	if s.DebugReadOnlyHostPath != "" && s.DebugReadWriteHostPath != "" {
 		return errors.New("local debug HOME cannot have both read-only and writable host mounts")

@@ -15,7 +15,14 @@ import (
 	api "github.com/jingyugao/cell-box/api/v1alpha1"
 	"github.com/jingyugao/cell-box/internal/boxprovider"
 	"github.com/jingyugao/cell-box/internal/guestapi"
+	"github.com/jingyugao/cell-box/internal/pathguard"
 )
+
+// Unit fixtures do not run in the Kubernetes host PID namespace.
+// The host-root check itself is covered by pathguard tests.
+func init() {
+	checkHostSelectorPaths = func(a, b, _ string) error { return pathguard.Disjoint(a, b) }
+}
 
 func workloadFixture(t *testing.T) (*coreFixture, boxRecord, string, string) {
 	t.Helper()
@@ -382,11 +389,23 @@ func TestHotSwitchStartsWithoutReleaseOrSelectorDirectory(t *testing.T) {
 	if err := svc.Close(); err != nil {
 		t.Fatal(err)
 	}
-	for _, rw := range []string{cfg.DataDir, filepath.Join(cfg.DataDir, "workload-selectors"), filepath.Dir(cfg.DataDir), "/unrelated"} {
+	for _, rw := range []string{cfg.DataDir, filepath.Join(cfg.DataDir, "workload-selectors"), filepath.Dir(cfg.DataDir)} {
 		cfg.Profiles[0].DebugReadWriteHostPath = rw
 		if _, err = New(cfg, providers); err == nil || !strings.Contains(err.Error(), "writable debug") {
 			t.Fatalf("debug %s accepted: %v", rw, err)
 		}
+	}
+	cfg.Profiles[0].DebugReadWriteHostPath = filepath.Join(cfg.Profiles[0].SharedReadOnlyHostPath, "runtime/debug-homes")
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("CoCell-style debug path: %v", err)
+	}
+	alias := filepath.Join(t.TempDir(), "selector-link")
+	if err := os.Symlink(filepath.Join(cfg.DataDir, "workload-selectors"), alias); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Profiles[0].DebugReadWriteHostPath = filepath.Join(alias, "missing-child")
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("accepted selector symlink alias")
 	}
 }
 
@@ -410,6 +429,14 @@ func TestKubernetesSelectorInitializesAndRecoversInNodeBase(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(cfg.DataDir, "workload-selectors")); !os.IsNotExist(err) {
 		t.Fatalf("unexpected metadata selector directory: %v", err)
 	}
+	p.DebugReadWriteHostPath = filepath.Join(p.SharedReadOnlyHostPath, "runtime/debug-homes")
+	p.Guest.Debug = guestapi.Identity{}
+	p.Guest.Tools = []guestapi.Tool{{ID: "tool", Executable: "/opt/cellbox/tools/tool"}}
+	p.MountedToolRuntimeImages = []string{p.Image}
+	p.DebugHomeImages = []string{p.Image}
+	if c := profileCapabilities(p); !c.MountedDebugHome || !c.WorkloadHotSwitch {
+		t.Fatalf("missing capabilities: %+v", c)
+	}
 	b.Profile = p
 	if err := svc.store.Write(context.Background(), func(tx *storeTx) error { return tx.PutBox(b) }); err != nil {
 		t.Fatal(err)
@@ -424,10 +451,23 @@ func TestKubernetesSelectorInitializesAndRecoversInNodeBase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer svc.Close()
 	data, err := os.ReadFile(filepath.Join(root, "boxes", b.Box.ID))
 	if err != nil || string(data) != active+"\n" {
 		t.Fatalf("recovered selector %q: %v", data, err)
+	}
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.store.UpdateBox(b.Box.ID, func(b *boxRecord) error { b.Profile.DebugReadWriteHostPath = filepath.Join(alias, "boxes"); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if recovered, err := New(cfg, providers); err == nil {
+		recovered.Close()
+		t.Fatal("recovered Box with selector alias")
 	}
 }
 
@@ -441,5 +481,31 @@ func TestHotSwitchRejectsVolumeMountsCoveringSelector(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "overlaps the workload selector") {
 			t.Fatalf("mount %q: %v", destination, err)
 		}
+	}
+}
+
+func TestWorkloadControlRejectsSelectorAliasBeforeIntent(t *testing.T) {
+	f, b, active, target := workloadFixture(t)
+	root := filepath.Join(f.config.DataDir, "workload-selectors")
+	if err := os.MkdirAll(root, 0755); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.store.UpdateBox(b.Box.ID, func(b *boxRecord) error {
+		b.Profile.DebugReadWriteHostPath = filepath.Join(alias, "boxes")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	code, body := f.call(t, "PUT", "/v1/boxes/"+b.Box.ID+"/workload", testClientToken, "", map[string]string{"revision": target, "expectedRevision": active, "requestId": "alias"})
+	if code < 400 {
+		t.Fatalf("accepted selector alias: %d %s", code, body)
+	}
+	_, err := readRecord[workloadStatus](context.Background(), f.service.store.db, workloadRequestKind, workloadRequestKey(b.Box.ID, "alias"))
+	if !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("unexpected intent: %v", err)
 	}
 }
