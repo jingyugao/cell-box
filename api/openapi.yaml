@@ -60,6 +60,14 @@ components:
           properties:
             code: {type: string}
             message: {type: string}
+        restored: {type: boolean, description: The failed attempt restored the managed configuration and verified the previous workload.}
+        rollbackError:
+          type: object
+          description: Recovery failed or could not be verified. Further switches are denied while this condition persists.
+          required: [code, message]
+          properties:
+            code: {type: string}
+            message: {type: string}
     Template:
       additionalProperties: false
       description: Client-owned template family. Revisions contain immutable build configuration.
@@ -1595,7 +1603,13 @@ paths:
     get:
       operationId: getBoxWorkload
       description: >-
-        Read persisted control-plane status. activeRevision is the initial template pin or the last committed active selection; idle does not assert Guest readiness. With requestId, return that operation even after a newer request. Use this after a timeout or lost response; 404 means no durable intent was found at the time of the query. switching and rolling_back are nonterminal. ready requires explicit Guest readiness. failed includes an error; no process rollback is promised by this version.
+        Read persisted control-plane status. activeRevision is initially the template pin and thereafter the committed active revision.
+        idle records the initial selection. switching and rolling_back are nonterminal.
+        ready means the Guest confirmed the candidate and Cellbox published the selection.
+        failed includes the operation error. restored confirms rollback to the previous workload.
+        rollbackError gives the additional recovery failure and blocks further switches.
+        Query with requestId after a canceled request, timeout or lost response, and poll until terminal.
+        A 404 means no durable intent was found at the time of the query.
       parameters:
       - {in: path, name: id, required: true, schema: {type: string}}
       - {in: query, name: requestId, schema: {type: string, pattern: '^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$'}}
@@ -1609,7 +1623,19 @@ paths:
     put:
       operationId: updateBoxWorkload
       description: >-
-        Legacy requests must omit both expectedRevision and requestId and retain their original 204 behavior. If either field is present, both must be non-null and non-empty and revision, expectedRevision, and requestId must all be valid; otherwise the request returns 400. expectedRevision compares to activeRevision. A requestId can be retried with the same target and returns its persisted result, even after a later operation; reusing it for another target returns 409. Conflicting expectedRevision or an operation in progress returns 409. Only explicitly enabled mounted profiles with a pinned initial revision admit the control protocol. This version does not inspect candidate content; a future Guest switch must preflight the v1alpha2 manifest and permissions before stopping the active process. In this version no Guest switch is attempted: accepted operations settle as failed with GUEST_READY_UNAVAILABLE, and the old active selector remains selected. A response timeout does not imply failure; query GET with requestId.
+        Omit both expectedRevision and requestId for the legacy revision-only request and its 204 response.
+        On hot-switch profiles the legacy request can reuse or restart the pinned selection when it is still active.
+        Supplying either control field requires both fields and a valid revision.
+        Hot switching requires an explicitly enabled mounted profile with a pinned initial revision.
+        expectedRevision compares to activeRevision. A repeated requestId with the same target returns its persisted result.
+        A different target for the same requestId, a conflicting expectedRevision, or an unresolved operation returns 409.
+        The Guest preflights the explicit v1alpha2 candidate before stopping the old Supervisor.
+        The handoff can interrupt service. A candidate with cmd must create the file pointed to by CELLBOX_WORKLOAD_READY_FILE
+        within the readiness deadline. The Guest allocates a fresh path for every launch. An idle candidate is ready after its
+        managed settings are installed. Listening ports alone do not prove candidate readiness.
+        A failed candidate is stopped, managed settings are restored, and the previous workload is restarted and verified.
+        A lost response or client cancellation can leave the outcome unknown to the caller. Use GET with requestId.
+        On Cellbox restart, an uncommitted attempt is reconciled to the previous selection. A durable commit recovers the new selection.
       parameters:
       - {in: path, name: id, required: true, schema: {type: string}}
       requestBody:

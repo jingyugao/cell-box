@@ -26,8 +26,9 @@ type healthRuntime interface {
 // low-latency resume waiter. Failures and missed LISTEN events converge through
 // the same controller and locally committed status feed.
 type HealthChecker struct {
-	Reconciler *Reconciler
-	Namespace  string
+	Reconciler        *Reconciler
+	Namespace         string
+	WorkloadSwitching func(context.Context, string) bool
 }
 
 type healthFailure struct {
@@ -151,6 +152,11 @@ func (h *HealthChecker) recordHealthResult(ctx context.Context, local *runtimeco
 		if w.Status.Phase == "Restoring" {
 			local.Notify(key)
 		}
+		return
+	}
+	if errors.Is(err, node.ErrPortsNotListening) && w.Status.Phase == "Running" &&
+		w.Spec.WorkloadHotSwitch && h.WorkloadSwitching != nil && h.WorkloadSwitching(ctx, w.Labels[api.BoxIDLabel]) {
+		delete(failures, key)
 		return
 	}
 	if w.Status.Phase == "Restoring" && !startupExpired && !errors.Is(err, node.ErrExecutionLost) {

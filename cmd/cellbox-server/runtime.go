@@ -122,7 +122,7 @@ func (o nodeOptions) validate(config service.Config) error {
 // newRuntime wires the same client, event source and desired-config reader into both sides.
 // The manager has no separate leader election: the process lease already fences
 // HTTP handlers, recovery workers, lifecycle work and warm pool maintenance.
-func newRuntime(kube *rest.Config, options nodeOptions, readDesired func(context.Context) ([]warmtemplates.Template, string, error)) (*resumable.Provider, manager.Manager, *node.Backend, error) {
+func newRuntime(kube *rest.Config, options nodeOptions, readDesired func(context.Context) ([]warmtemplates.Template, string, error), workloadSwitching func(context.Context, string) bool) (*resumable.Provider, manager.Manager, *node.Backend, error) {
 	p, err := resumable.NewForConfig(kube)
 	if err != nil {
 		return nil, nil, nil, errors.New("cannot initialize Kubernetes provider")
@@ -192,7 +192,7 @@ func newRuntime(kube *rest.Config, options nodeOptions, readDesired func(context
 	if err = mgr.Add(&runtimecontrol.Synchronizer{Client: local}); err != nil {
 		return nil, nil, nil, err
 	}
-	if err = mgr.Add(&controller.HealthChecker{Reconciler: r, Namespace: options.Namespace}); err != nil {
+	if err = mgr.Add(&controller.HealthChecker{Reconciler: r, Namespace: options.Namespace, WorkloadSwitching: workloadSwitching}); err != nil {
 		return nil, nil, nil, err
 	}
 	r.WarmPool = &controller.WarmPool{Reconciler: r, Namespace: options.Namespace, Size: options.WarmPoolSize, ReadDesired: readDesired, PublishObservation: p.SetWarmSnapshot}
@@ -234,11 +234,14 @@ func serveUnified(parent context.Context, config service.Config, dockerBinary st
 			}
 			records, _, err := resumable.BuildWarmTemplates(options.Namespace, desired)
 			return records, service.WarmDesiredHash(desired), err
+		}, func(ctx context.Context, id string) bool {
+			return app != nil && app.WorkloadSwitching(ctx, id)
 		})
 		if err != nil {
 			return err
 		}
 		providers[p.Name()], mgr, backend = p, m, b
+		config.AttachRuntimeJournal = p.Local.SetJournal
 		defer backend.Close()
 
 	}
@@ -269,14 +272,6 @@ func serveUnified(parent context.Context, config service.Config, dockerBinary st
 	if backend != nil {
 		backend.Objects = app.RuntimeObjects()
 		backend.Checkpoints = app.CheckpointStore()
-		provider := providers["resumable-k8s-pod"].(*resumable.Provider)
-		journal, err := app.RuntimeJournal(ctx)
-		if err != nil {
-			return errors.Join(err, app.Close())
-		}
-		if err := provider.Local.SetJournal(ctx, journal); err != nil {
-			return errors.Join(err, app.Close())
-		}
 	}
 	if provider, ok := providers["local-runsc"].(*localrunsc.Provider); ok {
 		provider.SetObjects(app.RuntimeObjects())

@@ -299,7 +299,11 @@ func (m *guestManager) install(binary, revision string) error {
 	go func() { _ = cmd.Wait(); close(g.done) }()
 	g.proxy = &httputil.ReverseProxy{Director: func(r *http.Request) { r.URL.Scheme = "http"; r.URL.Host = "worker" }, Transport: g.transport}
 	client := &http.Client{Transport: g.transport, Timeout: 300 * time.Millisecond}
-	deadline := time.Now().Add(5 * time.Second)
+	wait := 5 * time.Second
+	if m.cfg.WorkloadHotSwitch && !m.staged {
+		wait += workloadReadyTimeout + 6*time.Second
+	}
+	deadline := time.Now().Add(wait)
 	for time.Now().Before(deadline) && g.alive() {
 		res, e := client.Get("http://worker/__worker/ready")
 		if e == nil {

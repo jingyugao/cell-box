@@ -60,7 +60,7 @@ func TestWorkloadControlCASAndIdempotency(t *testing.T) {
 	status, body = f.call(t, "PUT", url, testClientToken, "", request)
 	wantStatus(t, status, 202, body)
 	result := decodeResponse[workloadStatus](t, body)
-	if result.State != "failed" || result.ActiveRevision != active || result.DesiredRevision != target || result.Error == nil || result.Error.Code != "GUEST_READY_UNAVAILABLE" {
+	if result.State != "failed" || result.ActiveRevision != active || result.DesiredRevision != target || result.Error == nil || result.Error.Code != "UNSUPPORTED_CAPABILITY" {
 		t.Fatalf("result %+v", result)
 	}
 	selector, err := os.ReadFile(filepath.Join(f.config.DataDir, "workload-selectors", "boxes", b.Box.ID))
@@ -91,7 +91,7 @@ func TestWorkloadControlCASAndIdempotency(t *testing.T) {
 	f.reopen(t)
 	status, body = f.call(t, "GET", url+"?requestId=req-1", testClientToken, "", nil)
 	wantStatus(t, status, 200, body)
-	if got := decodeResponse[workloadStatus](t, body); got.Error == nil || got.Error.Code != "GUEST_READY_UNAVAILABLE" {
+	if got := decodeResponse[workloadStatus](t, body); got.Error == nil || got.Error.Code != "UNSUPPORTED_CAPABILITY" {
 		t.Fatalf("reopened %+v", got)
 	}
 }
@@ -231,7 +231,7 @@ func TestWorkloadDoesNotReadCandidateOnHost(t *testing.T) {
 	code, body := f.call(t, "PUT", "/v1/boxes/"+b.Box.ID+"/workload", testClientToken, "", map[string]string{"revision": target, "expectedRevision": active, "requestId": "no-host-access"})
 	wantStatus(t, code, 202, body)
 	got := decodeResponse[workloadStatus](t, body)
-	if got.State != "failed" || got.ActiveRevision != active || got.Error == nil || got.Error.Code != "GUEST_READY_UNAVAILABLE" {
+	if got.State != "failed" || got.ActiveRevision != active || got.Error == nil || got.Error.Code != "UNSUPPORTED_CAPABILITY" {
 		t.Fatalf("unexpected state: %+v", got)
 	}
 }

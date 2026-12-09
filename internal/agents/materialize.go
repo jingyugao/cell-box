@@ -101,7 +101,11 @@ func directoryAtChecked(root *os.File, path string, create bool, check func(*os.
 		fd := int(dir.Fd())
 		next, info, err := openTrusted(fd, part, unix.O_DIRECTORY)
 		if create && errors.Is(err, os.ErrNotExist) {
-			if err = unix.Mkdirat(fd, part, 0755); err == nil || errors.Is(err, os.ErrExist) {
+			err = unix.Mkdirat(fd, part, 0755)
+			if err == nil {
+				err = dir.Sync()
+			}
+			if err == nil || errors.Is(err, os.ErrExist) {
 				next, info, err = openTrusted(fd, part, unix.O_DIRECTORY)
 			}
 		}
@@ -234,68 +238,159 @@ func ClearPluginSettings(targetRoot string) error {
 	return writeConfigs([]nativeConfig{{path: claudecode.PluginConfigPath}}, "", targetRoot, "")
 }
 
-func writeConfigs(files []nativeConfig, releaseRoot, targetRoot, manifestName string) error {
+// SettingsChange captures only the settings files owned by the materializer.
+type SettingsChange struct {
+	Path          string
+	Before, After settingsImage
+}
+
+type settingsImage struct {
+	Exists bool
+	Data   []byte
+	Mode   os.FileMode
+	GID    int
+}
+
+func withSettingsRoot(targetRoot string, f func(*os.File) error) error {
 	root, err := openRoot(targetRoot)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
-	// Serialize discovery as well as replacement: two releases can declare
-	// different agents whose configuration directories do not yet exist.
 	if err := unix.Flock(int(root.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		return fmt.Errorf("lock agent settings under %s: %w", targetRoot, err)
 	}
-	type pendingFile struct {
-		dir  *os.File
-		name string
-		info os.FileInfo
-		data []byte
+	return f(root)
+}
+
+func writeConfigs(files []nativeConfig, releaseRoot, targetRoot, manifestName string) error {
+	return withSettingsRoot(targetRoot, func(root *os.File) error {
+		changes, err := planConfigs(root, files, releaseRoot, manifestName)
+		if err != nil {
+			return err
+		}
+		return applySettings(root, changes, false)
+	})
+}
+
+// PlanSettings prepares an update without changing the installed settings.
+func PlanSettings(m agentconfig.Manifest, releaseRoot, targetRoot string) ([]SettingsChange, error) {
+	if err := ValidateRelease(m, releaseRoot); err != nil {
+		return nil, err
 	}
-	var pending []pendingFile
+	var changes []SettingsChange
+	err := withSettingsRoot(targetRoot, func(root *os.File) error {
+		var err error
+		changes, err = planConfigs(root, configs(m), releaseRoot, m.Metadata.Name)
+		return err
+	})
+	return changes, err
+}
+
+func planConfigs(root *os.File, files []nativeConfig, releaseRoot, manifestName string) ([]SettingsChange, error) {
+	var changes []SettingsChange
 	for _, cfg := range files {
-		declared := cfg.events != nil || len(cfg.plugins) > 0
-		dir, err := directoryAt(root, filepath.Dir(cfg.path), declared)
-		if !declared && errors.Is(err, os.ErrNotExist) {
+		before, err := settingsAt(root, cfg.path)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", cfg.path, err)
+		}
+		if cfg.events == nil && len(cfg.plugins) == 0 && !before.Exists {
 			continue
 		}
+		data, err := cfg.merge(before.Data, releaseRoot, manifestName)
 		if err != nil {
-			return fmt.Errorf("%s: %w", cfg.path, err)
-		}
-		defer dir.Close()
-		name := filepath.Base(cfg.path)
-		old, info, err := readSettings(dir, name)
-		if err != nil {
-			return fmt.Errorf("read %s: %w", cfg.path, err)
-		}
-		if !declared && info == nil {
-			continue
-		}
-		data, err := cfg.merge(old, releaseRoot, manifestName)
-		if err != nil {
-			return fmt.Errorf("merge %s: %w", cfg.path, err)
+			return nil, fmt.Errorf("merge %s: %w", cfg.path, err)
 		}
 		if len(data) > maxSettingsBytes {
-			return fmt.Errorf("%s exceeds %d bytes", cfg.path, maxSettingsBytes)
+			return nil, fmt.Errorf("%s exceeds %d bytes", cfg.path, maxSettingsBytes)
 		}
-		if !bytes.Equal(old, data) || (info != nil && data == nil) {
-			pending = append(pending, pendingFile{dir, name, info, data})
+		after := before
+		after.Data, after.Exists = data, data != nil
+		if after.Exists && !before.Exists {
+			after.Mode, after.GID = 0644, os.Getegid()
 		}
-	}
-	for _, file := range pending {
-		if file.data == nil {
-			if err := unix.Unlinkat(int(file.dir.Fd()), file.name, 0); err != nil {
-				return err
-			}
-			if err := unix.Fsync(int(file.dir.Fd())); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := replaceSettings(file.dir, file.name, file.info, file.data); err != nil {
-			return fmt.Errorf("write %s: %w", file.name, err)
+		if !sameSettings(before, after) {
+			changes = append(changes, SettingsChange{cfg.path, before, after})
 		}
 	}
-	return nil
+	return changes, nil
+}
+
+func settingsAt(root *os.File, path string) (settingsImage, error) {
+	dir, err := directoryAt(root, filepath.Dir(path), false)
+	if errors.Is(err, os.ErrNotExist) {
+		return settingsImage{}, nil
+	}
+	if err != nil {
+		return settingsImage{}, err
+	}
+	defer dir.Close()
+	data, info, err := readSettings(dir, filepath.Base(path))
+	if err != nil || info == nil {
+		return settingsImage{}, err
+	}
+	return settingsImage{true, data, info.Mode().Perm(), int(info.Sys().(*syscall.Stat_t).Gid)}, nil
+}
+
+func sameSettings(a, b settingsImage) bool {
+	return a.Exists == b.Exists && (!a.Exists || a.Mode == b.Mode && a.GID == b.GID && bytes.Equal(a.Data, b.Data))
+}
+
+// ApplySettings can replay a partial update or restore its before-images. It
+// refuses to overwrite an intervening edit.
+func ApplySettings(targetRoot string, changes []SettingsChange, restore bool) error {
+	if len(changes) == 0 {
+		return nil
+	}
+	return withSettingsRoot(targetRoot, func(root *os.File) error {
+		return applySettings(root, changes, restore)
+	})
+}
+
+func applySettings(root *os.File, changes []SettingsChange, restore bool) error {
+	var result error
+	for _, change := range changes {
+		err := applySetting(root, change, restore)
+		if err != nil {
+			result = errors.Join(result, fmt.Errorf("%s: %w", change.Path, err))
+			if !restore {
+				break
+			}
+		}
+	}
+	return result
+}
+
+func applySetting(root *os.File, change SettingsChange, restore bool) error {
+	switch change.Path {
+	case codex.ConfigPath, claudecode.ConfigPath, claudecode.PluginConfigPath:
+	default:
+		return errors.New("invalid managed settings path")
+	}
+	from, to := change.Before, change.After
+	if restore {
+		from, to = to, from
+	}
+	current, err := settingsAt(root, change.Path)
+	if err != nil || sameSettings(current, to) {
+		return err
+	}
+	if !sameSettings(current, from) {
+		return errors.New("managed settings changed during switch")
+	}
+	dir, err := directoryAt(root, filepath.Dir(change.Path), to.Exists)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	name := filepath.Base(change.Path)
+	if !to.Exists {
+		if err := unix.Unlinkat(int(dir.Fd()), name, 0); err != nil {
+			return err
+		}
+		return dir.Sync()
+	}
+	return replaceSettings(dir, name, to)
 }
 
 func readSettings(dir *os.File, name string) ([]byte, os.FileInfo, error) {
@@ -405,7 +500,7 @@ func mergeGroups(groups []any, hooks []agentconfig.Hook, prefix, release string)
 	return kept, changed, nil
 }
 
-func replaceSettings(dir *os.File, name string, prior os.FileInfo, data []byte) error {
+func replaceSettings(dir *os.File, name string, image settingsImage) error {
 	fd := int(dir.Fd())
 	tmp := "." + name + "." + rand.Text()
 	n, err := unix.Openat(fd, tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
@@ -414,16 +509,12 @@ func replaceSettings(dir *os.File, name string, prior os.FileInfo, data []byte) 
 	}
 	defer unix.Unlinkat(fd, tmp, 0)
 	f := os.NewFile(uintptr(n), tmp)
-	mode := os.FileMode(0644)
-	if prior != nil {
-		mode = prior.Mode().Perm()
-		err = f.Chown(-1, int(prior.Sys().(*syscall.Stat_t).Gid))
+	err = f.Chown(-1, image.GID)
+	if err == nil {
+		_, err = f.Write(image.Data)
 	}
 	if err == nil {
-		_, err = f.Write(data)
-	}
-	if err == nil {
-		err = f.Chmod(mode)
+		err = f.Chmod(image.Mode)
 	}
 	if err == nil {
 		err = f.Sync()

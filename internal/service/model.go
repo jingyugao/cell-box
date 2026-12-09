@@ -1,13 +1,16 @@
 package service
 
 import (
+	"context"
+	"time"
+
 	api "github.com/jingyugao/cell-box/api/v1alpha1"
 	"github.com/jingyugao/cell-box/internal/boxprovider"
 	"github.com/jingyugao/cell-box/internal/catalog"
 	"github.com/jingyugao/cell-box/internal/guestapi"
 	"github.com/jingyugao/cell-box/internal/objectstorage"
+	"github.com/jingyugao/cell-box/internal/runtimecontrol"
 	"github.com/jingyugao/cell-box/internal/volumebackup"
-	"time"
 )
 
 type Profile struct {
@@ -50,8 +53,9 @@ type Profile struct {
 	Guest     guestapi.Config `json:"guest"`
 }
 type Config struct {
-	CatalogBuilder catalog.Builder `json:"-"`
-	NodeBase       string          `json:"-"`
+	CatalogBuilder       catalog.Builder                                      `json:"-"`
+	AttachRuntimeJournal func(context.Context, *runtimecontrol.Journal) error `json:"-"`
+	NodeBase             string                                               `json:"-"`
 	// ClientID selects a data namespace; it is not an authenticated identity.
 	ClientID                  string               `json:"clientId,omitempty"`
 	ObjectStorage             objectstorage.Config `json:"objectStorage,omitempty"`

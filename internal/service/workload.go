@@ -43,8 +43,8 @@ func (s *Service) updateWorkload(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	if status.State == "switching" || status.State == "rolling_back" {
-		fail(w, apiError("CONFLICT", "Workload operation is in progress"))
+	if status.blocksSwitch() {
+		fail(w, apiError("CONFLICT", "A workload operation is in progress or requires recovery"))
 		return
 	}
 	if b.Profile.Guest.Env[guestapi.WorkloadReleasesEnv] == "" {

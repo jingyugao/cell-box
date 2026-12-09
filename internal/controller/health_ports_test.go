@@ -342,6 +342,16 @@ func TestRestoringHealthFailuresDoNotCarryIntoRunning(t *testing.T) {
 	if err := r.Status().Update(ctx, current); err != nil {
 		t.Fatal(err)
 	}
+	hot := current.DeepCopy()
+	hot.Spec.WorkloadHotSwitch = true
+	hot.Labels = map[string]string{api.BoxIDLabel: "box-switching"}
+	h.WorkloadSwitching = func(_ context.Context, id string) bool { return id == "box-switching" }
+	for range 4 {
+		h.recordHealthResult(ctx, local, failures, healthResult{resource: hot, err: node.ErrPortsNotListening})
+	}
+	if _, exists := failures[key]; exists {
+		t.Fatal("counted intentional port interruption during workload switch")
+	}
 	for count := 1; count <= 3; count++ {
 		current = &api.ResumablePod{}
 		if err := r.Get(ctx, key, current); err != nil {

@@ -249,7 +249,7 @@ func newCoreFixture(t *testing.T) *coreFixture {
 		Profiles: []Profile{{ID: "profile-a", Provider: "docker", Image: "sha256:" + strings.Repeat("a", 64), CPU: 1, MemoryMiB: 512, AutoTrustImportedImages: true, Guest: guestapi.DefaultConfig()}},
 	}
 	var err error
-	f.service, err = New(f.config, map[string]boxprovider.Provider{"docker": f.provider})
+	f.service, err = New(f.config, map[string]boxprovider.Provider{"docker": f.provider, "local-runsc": f.provider})
 	if err != nil {
 		f.guest.Close()
 		t.Fatal(err)
@@ -269,7 +269,7 @@ func (f *coreFixture) reopen(t *testing.T) {
 	}
 	f.service = nil
 	var err error
-	f.service, err = New(f.config, map[string]boxprovider.Provider{"docker": f.provider})
+	f.service, err = New(f.config, map[string]boxprovider.Provider{"docker": f.provider, "local-runsc": f.provider})
 	if err != nil {
 		t.Fatal(err)
 	}

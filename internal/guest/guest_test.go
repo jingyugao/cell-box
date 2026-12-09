@@ -1206,7 +1206,13 @@ func TestReadOnlyReleaseActivateSwitchAndWorkerHandoff(t *testing.T) {
 		source := filepath.Join(scratch, "app.go")
 		program := `package main
 import ("fmt"; "os"; "time")
-func main() { if err := os.WriteFile("/workspace/started", []byte(fmt.Sprintf("%d:%d:%s", os.Getuid(), os.Getgid(), os.Args[1])), 0644); err != nil { panic(err) }; time.Sleep(time.Minute) }`
+func main() {
+	if err := os.WriteFile("/workspace/started", []byte(fmt.Sprintf("%d:%d:%s", os.Getuid(), os.Getgid(), os.Args[1])), 0644); err != nil { panic(err) }
+	if path := os.Getenv("CELLBOX_WORKLOAD_READY_FILE"); path != "" {
+		if err := os.WriteFile(path, nil, 0600); err != nil { panic(err) }
+	}
+	time.Sleep(time.Minute)
+}`
 		if err := os.WriteFile(source, []byte(program), 0644); err != nil {
 			t.Fatal(err)
 		}
@@ -1509,6 +1515,52 @@ func main() { if err := os.WriteFile("/workspace/started", []byte(fmt.Sprintf("%
 	update(idle, 204)
 	check("GET", "/healthz", nil, 200)
 	check("POST", "/v1/activate", nil, 204)
+
+	hotCfg := cfg
+	hotCfg.WorkloadHotSwitch, hotCfg.HarnessRevision = true, good
+	hot, err := NewServer(hotCfg, "/bin/guest", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hot.Shutdown()
+	if err := hot.Activate(); err != nil {
+		t.Fatal(err)
+	}
+	activePID := hot.hotWorkloadPID()
+	attempt := func(rev string, generation int64) guestapi.WorkloadResult {
+		t.Helper()
+		data, err := json.Marshal(guestapi.WorkloadSwitch{
+			RequestID: "stop-failure", Generation: generation, Revision: rev, ActiveRevision: good,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := request(hot.Handler(), "PUT", guestapi.WorkloadSwitchPath, bytes.NewReader(data))
+		if w.Code != http.StatusOK {
+			t.Fatalf("switch: %d %s", w.Code, w.Body)
+		}
+		var result guestapi.WorkloadResult
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	hot.stopManagedWorkload = func() error { return errors.New("injected stop error") }
+	if rejected := attempt(bad, 1); rejected.State != "failed" || rejected.RollbackError != "" ||
+		!strings.Contains(rejected.Error, "preflight candidate") || hot.hotWorkloadPID() != activePID {
+		t.Fatalf("invalid explicit candidate: %+v", rejected)
+	}
+	before, err := os.ReadFile("/etc/codex/hooks.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := attempt(idle, 2)
+	after, err := os.ReadFile("/etc/codex/hooks.json")
+	if failed.State != "failed" || !strings.Contains(failed.Error, "injected stop error") ||
+		failed.RollbackError == "" || failed.Restored || err != nil || !bytes.Equal(before, after) ||
+		hot.hotWorkloadPID() != activePID || unix.Kill(activePID, 0) != nil {
+		t.Fatalf("failure stopping old Supervisor: %+v, PID=%d, settings=%s, err=%v", failed, hot.hotWorkloadPID(), after, err)
+	}
 }
 
 // Exercise a real supervisor control socket and actual worker generations. The

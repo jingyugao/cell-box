@@ -157,6 +157,12 @@ func (s *Server) updateWorkload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid workload revision", 400)
 		return
 	}
+	s.workloadMu.Lock()
+	defer s.workloadMu.Unlock()
+	if s.cfg.WorkloadHotSwitch {
+		s.refreshHotWorkload(w, req.Revision)
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cfg, revision, v2, err := s.selectedWorkload()
@@ -227,6 +233,43 @@ func (s *Server) updateWorkload(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// The revision-only request may reuse or restart the published selection.
+func (s *Server) refreshHotWorkload(w http.ResponseWriter, want string) {
+	cfg, revision, v2, err := s.selectedWorkload()
+	if err != nil || want != revision {
+		http.Error(w, "requested workload is not available", 422)
+		return
+	}
+	j, err := readWorkloadJournal()
+	if err != nil || j.Generation != 0 && (!j.Settled || j.RollbackError != "") {
+		http.Error(w, "workload operation requires reconciliation", 409)
+		return
+	}
+	s.mu.Lock()
+	if !s.active {
+		s.mu.Unlock()
+		http.Error(w, "workload has not been activated", 409)
+		return
+	}
+	s.mu.Unlock()
+	if !s.runningRevision(revision) {
+		if _, _, err := s.prepareWorkloadRevision(revision); err != nil {
+			http.Error(w, "requested workload failed validation", 422)
+			return
+		}
+		s.setWorkloadChanging(true)
+		defer s.setWorkloadChanging(false)
+		if err := s.restartHotWorkload(cfg, revision, v2); err != nil {
+			s.mu.Lock()
+			s.workloadFailed = true
+			s.mu.Unlock()
+			http.Error(w, "could not restart selected workload", 500)
+			return
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func releaseToolEnabled(c guestapi.Config, id string) bool {
 	return c.Env[guestapi.WorkloadReleasesEnv] != "" && slices.Contains(strings.Split(c.Env[guestapi.ReleaseToolsEnv], ","), id)
 }
@@ -248,6 +291,10 @@ func (s *Server) toolRelease() (root, revision string, err error) {
 			return "", "", errors.New("invalid platform tool revision")
 		}
 		return root, revision, nil
+	}
+	if s.cfg.WorkloadHotSwitch {
+		_, revision, _, err = s.selectedWorkload()
+		return s.cfg.Env[guestapi.WorkloadReleasesEnv], revision, err
 	}
 	s.mu.Lock()
 	revision = s.revision

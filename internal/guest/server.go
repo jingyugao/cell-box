@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -23,6 +24,9 @@ type Server struct {
 	cfg                 guestapi.Config
 	self                string
 	launch              func(guestapi.Config) (*os.Process, error)
+	launchPrepared      func(guestapi.Config) (*os.Process, error)
+	workloadMu          sync.Mutex
+	workloadChanging    bool
 	workloadRunning     func() (bool, error)
 	stopManagedWorkload func() error
 	tools               map[string]compiledTool
@@ -50,7 +54,15 @@ func NewServer(c guestapi.Config, self string, staged bool) (*Server, error) {
 		return nil, errors.New("guest executable path must be absolute")
 	}
 	transport := &http.Transport{Proxy: nil, MaxIdleConns: 64, MaxIdleConnsPerHost: 8, IdleConnTimeout: 30 * time.Second, ResponseHeaderTimeout: 30 * time.Second}
-	return &Server{cfg: c, self: self, launch: func(cfg guestapi.Config) (*os.Process, error) { return startWorkload(self, cfg) }, tools: tools, staged: staged, proxyTransport: transport, identity: c.Env[guestapi.InstanceIDEnv], boxID: c.Env[guestapi.BoxIDEnv]}, nil
+	return &Server{
+		cfg: c, self: self, tools: tools, staged: staged, proxyTransport: transport,
+		identity: c.Env[guestapi.InstanceIDEnv], boxID: c.Env[guestapi.BoxIDEnv],
+		launch: func(cfg guestapi.Config) (*os.Process, error) { return startWorkload(self, cfg) },
+		launchPrepared: func(cfg guestapi.Config) (*os.Process, error) {
+			p, _, err := spawnWorkload(self, cfg)
+			return p, err
+		},
+	}, nil
 }
 
 func (s *Server) Handler() http.Handler {
@@ -61,7 +73,7 @@ func (s *Server) Handler() http.Handler {
 		}
 		s.mu.Lock()
 		running, err := s.workloadAlive()
-		failed := s.workloadFailed || s.monitorWorkload && (err != nil || !running)
+		failed := s.workloadChanging || s.workloadFailed || s.monitorWorkload && (err != nil || !running)
 		s.mu.Unlock()
 		if failed {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "workload failed"})
@@ -77,6 +89,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/archive", s.archiveHandler)
 	mux.HandleFunc("POST /v1/restore", s.restoreHandler)
 	mux.HandleFunc("PUT /v1/workload", s.updateWorkload)
+	mux.HandleFunc("PUT "+guestapi.WorkloadSwitchPath, s.switchWorkload)
+	mux.HandleFunc("GET "+guestapi.WorkloadSwitchPath, s.getWorkloadSwitch)
+	mux.HandleFunc("POST "+guestapi.WorkloadSwitchPath+"/reconcile", s.reconcileWorkload)
 	mux.HandleFunc("POST /v1/activate", s.activateHandler)
 	mux.HandleFunc("POST /v1/quiesce", s.quiesceHandler)
 	mux.HandleFunc("POST /v1/unquiesce", s.unquiesceHandler)
@@ -131,8 +146,13 @@ func (s *Server) identityHandler(w http.ResponseWriter, r *http.Request) {
 	s.boxID = boxID
 	s.identityMu.Unlock()
 	s.loadCredentialSources()
-	if !s.staged && s.cfg.Env[guestapi.WorkloadReleasesEnv] != "" {
-		if err := s.Activate(); err != nil {
+	recoverStaged := false
+	if s.staged && s.cfg.WorkloadHotSwitch {
+		j, err := readWorkloadJournal()
+		recoverStaged = err != nil || j.Generation != 0
+	}
+	if (!s.staged || recoverStaged) && s.cfg.Env[guestapi.WorkloadReleasesEnv] != "" {
+		if err := s.Activate(); err != nil && !s.cfg.WorkloadHotSwitch {
 			http.Error(w, "cannot start selected workload", 500)
 			return
 		}
@@ -322,9 +342,26 @@ func (s *Server) Start() error {
 	s.loadCredentialSources()
 	// Warm and cold resumable guests receive their Box identity after boot.
 	if s.staged || (s.cfg.Env[guestapi.WorkloadReleasesEnv] != "" && s.instanceID() == "") {
+		if s.cfg.WorkloadHotSwitch {
+			j, err := readWorkloadJournal()
+			if err != nil || j.Generation != 0 {
+				// A restarted Guest awaits Box binding before recovery.
+				s.mu.Lock()
+				s.workloadFailed = true
+				s.mu.Unlock()
+			}
+		}
 		return nil
 	}
-	return s.Activate()
+	err := s.Activate()
+	if s.cfg.WorkloadHotSwitch {
+		// Keep the recovery API reachable when the selected workload fails.
+		if err != nil {
+			slog.Error("cannot activate selected workload", "error", err)
+		}
+		return nil
+	}
+	return err
 }
 
 func (s *Server) activateHandler(w http.ResponseWriter, r *http.Request) {
@@ -336,6 +373,11 @@ func (s *Server) activateHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) Activate() error {
+	s.workloadMu.Lock()
+	defer s.workloadMu.Unlock()
+	if s.cfg.WorkloadHotSwitch {
+		return s.activateHotWorkload()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.active || s.restoring {
@@ -385,6 +427,8 @@ func (s *Server) ListenAndServe() error {
 
 func (s *Server) Shutdown() {
 	s.proxyTransport.CloseIdleConnections()
+	s.workloadMu.Lock()
+	defer s.workloadMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.proc != nil {
@@ -401,7 +445,7 @@ func (s *Server) endCommand() { s.mu.Lock(); s.busy--; s.mu.Unlock() }
 func (s *Server) quiesceHandler(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.busy > 0 || r.Context().Value(pendingWorkKey{}) == true {
+	if s.workloadChanging || s.busy > 0 || r.Context().Value(pendingWorkKey{}) == true {
 		http.Error(w, "guest has active commands", 409)
 		return
 	}

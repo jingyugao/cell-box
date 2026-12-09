@@ -247,7 +247,7 @@ func (s *Server) archiveDir(tw *tar.Writer, rel string, depth int, remaining *in
 
 func (s *Server) restoreHandler(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
-	active := s.active || s.restoring
+	active := s.active || s.restoring || s.workloadChanging
 	if !active {
 		s.restoring = true
 	}

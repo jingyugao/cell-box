@@ -70,10 +70,8 @@ func (s *Service) RuntimeObjects() objectstorage.Objects { return s.objects }
 
 func (s *Service) CheckpointStore() inventory.CheckpointStore { return s.store }
 
-// RuntimeJournal uses the same database as operations and metadata, with commits
-// in memory and a log until they reach it. Call it once, before runtime workers
-// start, and stop the runtime synchronizer before closing the service.
-func (s *Service) RuntimeJournal(ctx context.Context) (*runtimecontrol.Journal, error) {
+// openRuntimeJournal borrows the service store before runtime workers start.
+func (s *Service) openRuntimeJournal(ctx context.Context) (*runtimecontrol.Journal, error) {
 	journal, err := runtimecontrol.OpenRelaxedJournal(ctx, s.store.relaxed, s.store.db, filepath.Join(s.store.dir, "runtime-journal.log"))
 	if err != nil {
 		return nil, err
@@ -165,17 +163,20 @@ func NewContext(parent context.Context, config Config, providers map[string]boxp
 		store.Close()
 		return nil, err
 	}
+	if attach := config.AttachRuntimeJournal; attach != nil {
+		journal, err := s.openRuntimeJournal(ctx)
+		if err == nil {
+			err = attach(ctx, journal)
+		}
+		if err != nil {
+			return nil, errors.Join(err, s.Close())
+		}
+	}
 	if err := s.recoverWorkloads(ctx); err != nil {
-		cancel()
-		s.catalog.Close()
-		store.Close()
-		return nil, err
+		return nil, errors.Join(err, s.Close())
 	}
 	if err := s.pruneMetadata(time.Now().UTC()); err != nil {
-		cancel()
-		s.catalog.Close()
-		store.Close()
-		return nil, err
+		return nil, errors.Join(err, s.Close())
 	}
 	s.startRetention()
 	s.startRuntimeObservers()
@@ -634,6 +635,9 @@ func projectRuntimeObservation(ctx context.Context, current *boxRecord, ob boxpr
 
 func (s *Service) connection(ctx context.Context, b boxRecord) (boxprovider.Connection, error) {
 	p := s.providers[b.Profile.Provider]
+	if p == nil {
+		return boxprovider.Connection{}, fmt.Errorf("provider %s is not configured for Box %s", b.Profile.Provider, b.Box.ID)
+	}
 	if cached, ok := p.(boxprovider.CachedGuestProvider); ok && b.GuestIdentity != "" {
 		conn, err := cached.CachedGuestForExecution(ctx, b.Handle, b.ExecutionID)
 		if errors.Is(err, boxprovider.ErrStaleExecution) {

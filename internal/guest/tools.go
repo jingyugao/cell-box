@@ -244,6 +244,10 @@ func startWorkloadWithWait(self string, c guestapi.Config) (*os.Process, <-chan 
 	if err := setupWorkload(self, c); err != nil {
 		return nil, nil, err
 	}
+	return spawnWorkload(self, c)
+}
+
+func spawnWorkload(self string, c guestapi.Config) (*os.Process, <-chan struct{}, error) {
 	cmd := exec.Command(self, append([]string{"__child"}, c.Command...)...)
 	cmd.Dir = c.Workspace
 	if c.CommandDir != "" {
