@@ -21,6 +21,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1183,7 +1184,7 @@ func TestReadOnlyReleaseActivateSwitchAndWorkerHandoff(t *testing.T) {
 		if err := os.Chmod(scratch, 0755); err != nil {
 			t.Fatal(err)
 		}
-		for _, dir := range []string{"bin", "workspace", "manager", "etc", "proc", "dev", "selector-source/boxes", strings.TrimPrefix(api.WorkloadSelectorMountPath, "/"), strings.TrimPrefix(root, "/") + "/boxes"} {
+		for _, dir := range []string{"bin", "workspace", "manager", "manager-hot", "etc", "proc", "dev", "selector-source/boxes", strings.TrimPrefix(api.WorkloadSelectorMountPath, "/"), strings.TrimPrefix(root, "/") + "/boxes"} {
 			if err := os.MkdirAll(filepath.Join(scratch, dir), 0755); err != nil {
 				t.Fatal(err)
 			}
@@ -1211,11 +1212,11 @@ func main() {
 		if err := os.WriteFile("/workspace/setup", []byte(fmt.Sprint(os.Getuid())), 0644); err != nil { panic(err) }
 		return
 	}
+	if err := os.WriteFile("/workspace/started", []byte(fmt.Sprintf("%d:%d:%s:%s", os.Getuid(), os.Getgid(), os.Args[1], os.Getenv("CELLBOX_BOX_ID"))), 0644); err != nil { panic(err) }
 	if path := os.Getenv("CELLBOX_WORKLOAD_READY_FILE"); path != "" {
 		if err := os.WriteFile("/workspace/ready-env", []byte(path), 0644); err != nil { panic(err) }
 		if err := os.WriteFile(path, nil, 0600); err != nil { panic(err) }
 	}
-	if err := os.WriteFile("/workspace/started", []byte(fmt.Sprintf("%d:%d:%s", os.Getuid(), os.Getgid(), os.Args[1])), 0644); err != nil { panic(err) }
 	time.Sleep(time.Minute)
 }`
 		if err := os.WriteFile(source, []byte(program), 0644); err != nil {
@@ -1376,38 +1377,31 @@ func main() {
 	cfg := guestapi.DefaultConfig()
 	cfg.Command = []string{guestapi.Binary, "mounted-workload"}
 	cfg.Env = map[string]string{guestapi.WorkloadReleasesEnv: root, guestapi.BoxIDEnv: "box-1"}
+	startManager := func(m *guestManager, control http.HandlerFunc) {
+		t.Helper()
+		l, err := net.Listen("unix", filepath.Join(m.directory, "control"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctl := &http.Server{Handler: control}
+		go ctl.Serve(l)
+		t.Cleanup(func() {
+			request(http.HandlerFunc(m.launch), "DELETE", "/process", nil)
+			m.mu.Lock()
+			g := m.current
+			m.current = nil
+			m.mu.Unlock()
+			if g != nil {
+				g.retire()
+			}
+			_ = ctl.Close()
+		})
+		if err := m.install(m.self, "first"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	m := &guestManager{cfg: cfg, self: "/bin/guest", directory: "/manager", staged: true}
-	l, err := net.Listen("unix", "/manager/control")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctl := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		result := httptest.NewRecorder()
-		m.launch(result, r)
-		if result.Code >= 400 {
-			fmt.Fprintf(os.Stderr, "supervisor %s %s: %s", r.Method, r.URL.Path, result.Body)
-		}
-		for k, values := range result.Header() {
-			w.Header()[k] = values
-		}
-		w.WriteHeader(result.Code)
-		_, _ = w.Write(result.Body.Bytes())
-	})}
-	go ctl.Serve(l)
-	defer ctl.Close()
-	defer func() {
-		request(http.HandlerFunc(m.launch), "DELETE", "/process", nil)
-		m.mu.Lock()
-		g := m.current
-		m.current = nil
-		m.mu.Unlock()
-		if g != nil {
-			g.retire()
-		}
-	}()
-	if err := m.install(m.self, "first"); err != nil {
-		t.Fatal(err)
-	}
+	startManager(m, m.launch)
 	forward := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { m.forward(w, r, false) })
 	check := func(method, path string, body io.Reader, want int) {
 		t.Helper()
@@ -1426,7 +1420,7 @@ func main() {
 	for {
 		b, err := os.ReadFile("/workspace/started")
 		if err == nil {
-			if string(b) != "11000:11000:a b" {
+			if string(b) != "11000:11000:a b:box-1" {
 				t.Fatalf("unexpected workload identity/argv: %q", b)
 			}
 			break
@@ -1530,22 +1524,54 @@ func main() {
 
 	hotCfg := cfg
 	hotCfg.WorkloadHotSwitch, hotCfg.HarnessRevision = true, good
-	hotCfg.Env = map[string]string{guestapi.WorkloadReleasesEnv: root, guestapi.BoxIDEnv: "box-1", guestapi.WorkloadSetupEnv: "true"}
+	hotCfg.Env = map[string]string{
+		guestapi.WorkloadReleasesEnv: root, guestapi.PlatformReleasesEnv: platformReleases, guestapi.WorkloadSetupEnv: "true",
+	}
 	if err := os.Remove("/workspace/started"); err != nil && !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
 	}
-	hot, err := NewServer(hotCfg, "/bin/guest", false)
-	if err != nil {
-		t.Fatal(err)
+	hot := &guestManager{cfg: hotCfg, self: "/bin/guest", directory: "/manager-hot"}
+	var failStop atomic.Bool
+	startManager(hot, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete && r.URL.Path == "/process" && failStop.Load() {
+			http.Error(w, "injected stop error", 500)
+			return
+		}
+		hot.launch(w, r)
+	})
+	hotRequest := func(method, path string, body io.Reader) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, body)
+		r.Header.Set(guestapi.InstanceIDHeader, "guest-for-box-1")
+		if path == "/v1/identity" {
+			r.Header.Set(guestapi.BoxIDHeader, "box-1")
+		}
+		w := httptest.NewRecorder()
+		hot.forward(w, r, false)
+		return w
 	}
-	defer hot.Shutdown()
-	if err := hot.Activate(); err != nil {
-		t.Fatal(err)
+	bind := func(t *testing.T) {
+		t.Helper()
+		w := hotRequest("POST", "/v1/identity", strings.NewReader(`{"instanceId":"guest-for-box-1"}`))
+		if w.Code != http.StatusOK {
+			t.Fatalf("bind Guest: %d %s", w.Code, w.Body)
+		}
 	}
-	t.Run("initial pin retains activation contract", func(t *testing.T) {
+	hotPID := func() int {
+		hot.processMu.Lock()
+		defer hot.processMu.Unlock()
+		return hot.workloadPIDLocked()
+	}
+	if hotPID() != 0 {
+		t.Fatal("initial pin started before identity binding")
+	}
+	if !t.Run("managed initial pin uses bound Box ID and retains activation contract", func(t *testing.T) {
+		bind(t)
 		for deadline := time.Now().Add(3 * time.Second); ; {
-			_, err := os.Stat("/workspace/started")
+			started, err := os.ReadFile("/workspace/started")
 			if err == nil {
+				if string(started) != "11000:11000:a b:box-1" {
+					t.Fatalf("initial workload identity/argv: %q", started)
+				}
 				break
 			}
 			if time.Now().After(deadline) {
@@ -1558,17 +1584,21 @@ func main() {
 		if err != nil || string(setup) != "0" || len(ready) != 0 {
 			t.Fatalf("expected protected setup as root and no ready path, got setup=%q (%v), ready=%q", setup, err, ready)
 		}
-	})
-	activePID := hot.hotWorkloadPID()
-	attempt := func(rev string, generation int64) guestapi.WorkloadResult {
+		initialPID := hotPID()
+		bind(t)
+		if initialPID == 0 || hotPID() != initialPID || hot.cfg.Env[guestapi.BoxIDEnv] != "" {
+			t.Fatal("repeated binding replaced the workload or changed the Supervisor configuration")
+		}
+	}) {
+		return
+	}
+	workloadRequest := func(method, path string, input any) guestapi.WorkloadResult {
 		t.Helper()
-		data, err := json.Marshal(guestapi.WorkloadSwitch{
-			RequestID: "stop-failure", Generation: generation, Revision: rev, ActiveRevision: good,
-		})
+		data, err := json.Marshal(input)
 		if err != nil {
 			t.Fatal(err)
 		}
-		w := request(hot.Handler(), "PUT", guestapi.WorkloadSwitchPath, bytes.NewReader(data))
+		w := hotRequest(method, path, bytes.NewReader(data))
 		if w.Code != http.StatusOK {
 			t.Fatalf("switch: %d %s", w.Code, w.Body)
 		}
@@ -1578,21 +1608,56 @@ func main() {
 		}
 		return result
 	}
-	hot.stopManagedWorkload = func() error { return errors.New("injected stop error") }
-	if rejected := attempt(bad, 1); rejected.State != "failed" || rejected.RollbackError != "" ||
-		!strings.Contains(rejected.Error, "preflight candidate") || hot.hotWorkloadPID() != activePID {
+	initialPID := hotPID()
+	for _, file := range []string{"/workspace/setup", "/workspace/started"} {
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	op := guestapi.WorkloadSwitch{RequestID: "repin", Generation: 1, Revision: good, ActiveRevision: good}
+	if candidate := workloadRequest("PUT", guestapi.WorkloadSwitchPath, op); candidate.State != "ready" {
+		t.Fatalf("hot candidate: %+v", candidate)
+	}
+	selection := guestapi.WorkloadSelection{Revision: good, Generation: op.Generation}
+	if err := os.WriteFile("/selector-source/boxes/box-1", []byte(selection.String()), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if committed := workloadRequest("POST", guestapi.WorkloadSwitchPath+"/reconcile", guestapi.WorkloadReconcile{WorkloadSwitch: op, Commit: true}); !committed.Committed || committed.State != "ready" {
+		t.Fatalf("hot commit: %+v", committed)
+	}
+	started, err := os.ReadFile("/workspace/started")
+	if err != nil || string(started) != "11000:11000:a b:box-1" || hotPID() == 0 || hotPID() == initialPID {
+		t.Fatalf("hot workload identity/argv=%q (%v), PID=%d, initial=%d", started, err, hotPID(), initialPID)
+	}
+	ready, err := os.ReadFile("/workspace/ready-env")
+	if err != nil || !validWorkloadReadyFile(string(ready)) {
+		t.Fatalf("hot workload ready path: %q (%v)", ready, err)
+	}
+	if _, err := os.Stat("/workspace/setup"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("hot workload reran protected setup: %v", err)
+	}
+	activePID := hotPID()
+	attempt := func(rev string, generation int64) guestapi.WorkloadResult {
+		t.Helper()
+		return workloadRequest("PUT", guestapi.WorkloadSwitchPath, guestapi.WorkloadSwitch{
+			RequestID: "stop-failure", Generation: generation, Revision: rev, ActiveRevision: good,
+		})
+	}
+	failStop.Store(true)
+	if rejected := attempt(bad, 2); rejected.State != "failed" || rejected.RollbackError != "" ||
+		!strings.Contains(rejected.Error, "preflight candidate") || hotPID() != activePID {
 		t.Fatalf("invalid explicit candidate: %+v", rejected)
 	}
 	before, err := os.ReadFile("/etc/codex/hooks.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	failed := attempt(idle, 2)
+	failed := attempt(idle, 3)
 	after, err := os.ReadFile("/etc/codex/hooks.json")
 	if failed.State != "failed" || !strings.Contains(failed.Error, "injected stop error") ||
 		failed.RollbackError == "" || failed.Restored || err != nil || !bytes.Equal(before, after) ||
-		hot.hotWorkloadPID() != activePID || unix.Kill(activePID, 0) != nil {
-		t.Fatalf("failure stopping old Supervisor: %+v, PID=%d, settings=%s, err=%v", failed, hot.hotWorkloadPID(), after, err)
+		hotPID() != activePID || unix.Kill(activePID, 0) != nil {
+		t.Fatalf("failure stopping old Supervisor: %+v, PID=%d, settings=%s, err=%v", failed, hotPID(), after, err)
 	}
 }
 

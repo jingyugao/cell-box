@@ -91,12 +91,20 @@ func ServeWorker(input io.Reader) error {
 	if err != nil {
 		return err
 	}
-	launch := func(path string, input any) (*os.Process, error) {
+	launch := func(path string, input any, boxID string) (*os.Process, error) {
 		body, err := json.Marshal(input)
 		if err != nil {
 			return nil, err
 		}
-		res, err := ctl.Post("http://supervisor"+path, "application/json", bytes.NewReader(body))
+		req, err := http.NewRequest(http.MethodPost, "http://supervisor"+path, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if boxID != "" {
+			req.Header.Set(guestapi.BoxIDHeader, boxID)
+		}
+		res, err := ctl.Do(req)
 		if err != nil {
 			return nil, err
 		}
@@ -113,12 +121,12 @@ func ServeWorker(input io.Reader) error {
 		return &os.Process{Pid: pid}, nil
 	}
 	s.launch = func(cfg guestapi.Config) (*os.Process, error) {
-		return launch("/process", cfg.Command)
+		return launch("/process", cfg.Command, cfg.Env[guestapi.BoxIDEnv])
 	}
 	s.launchPrepared = func(cfg guestapi.Config) (*os.Process, error) {
 		return launch("/process/prepared", preparedProcess{
 			Command: cfg.Command, ReadyFile: cfg.Env[guestapi.WorkloadReadyFileEnv], BoxID: cfg.Env[guestapi.BoxIDEnv],
-		})
+		}, "")
 	}
 	s.workloadRunning = func() (bool, error) {
 		res, err := ctl.Get("http://supervisor/process")
@@ -292,15 +300,18 @@ func (m *guestManager) launch(w http.ResponseWriter, r *http.Request) {
 		if !decodeJSONLimit(w, r, &input, processJSONLimit+1024) {
 			return
 		}
-		if input.BoxID != "" && !boxIDPattern.MatchString(input.BoxID) {
-			http.Error(w, "invalid workload Box ID", 400)
+	} else {
+		if !decodeJSONLimit(w, r, &input.Command, processJSONLimit) {
 			return
 		}
-		if input.ReadyFile != "" && !validWorkloadReadyFile(input.ReadyFile) {
-			http.Error(w, "invalid workload ready path", 400)
-			return
-		}
-	} else if !decodeJSONLimit(w, r, &input.Command, processJSONLimit) {
+		input.BoxID = r.Header.Get(guestapi.BoxIDHeader)
+	}
+	if input.BoxID != "" && !boxIDPattern.MatchString(input.BoxID) {
+		http.Error(w, "invalid workload Box ID", 400)
+		return
+	}
+	if prepared && input.ReadyFile != "" && !validWorkloadReadyFile(input.ReadyFile) {
+		http.Error(w, "invalid workload ready path", 400)
 		return
 	}
 	argv := input.Command
@@ -318,15 +329,20 @@ func (m *guestManager) launch(w http.ResponseWriter, r *http.Request) {
 	m.process, m.processDone, m.command = nil, nil, nil
 	cfg := m.cfg
 	cfg.Command = argv
-	start := startWorkloadWithWait
-	if prepared {
+	if prepared || input.BoxID != "" {
 		cfg.Env = maps.Clone(cfg.Env)
-		delete(cfg.Env, guestapi.WorkloadReadyFileEnv)
-		if input.ReadyFile != "" {
-			cfg.Env[guestapi.WorkloadReadyFileEnv] = input.ReadyFile
+		if cfg.Env == nil {
+			cfg.Env = make(map[string]string)
 		}
 		if input.BoxID != "" {
 			cfg.Env[guestapi.BoxIDEnv] = input.BoxID
+		}
+	}
+	start := startWorkloadWithWait
+	if prepared {
+		delete(cfg.Env, guestapi.WorkloadReadyFileEnv)
+		if input.ReadyFile != "" {
+			cfg.Env[guestapi.WorkloadReadyFileEnv] = input.ReadyFile
 		}
 		start = spawnWorkload
 	}
