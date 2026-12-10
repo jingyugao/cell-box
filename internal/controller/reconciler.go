@@ -8,6 +8,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"path"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	api "github.com/jingyugao/cell-box/api/v1alpha1"
 	"github.com/jingyugao/cell-box/internal/boxprovider"
 	"github.com/jingyugao/cell-box/internal/homevolume"
+	"github.com/jingyugao/cell-box/internal/pathguard"
 	"github.com/jingyugao/cell-box/internal/runtime"
 	"github.com/jingyugao/cell-box/internal/runtimecontrol"
 	"github.com/jingyugao/cell-box/internal/telemetry"
@@ -187,6 +189,10 @@ func hostVolumes(w *api.ResumablePod, nodeBases ...string) []core.Volume {
 		directory := core.HostPathDirectory
 		volumes = append(volumes, core.Volume{Name: mountVolumeName(mount, i), VolumeSource: core.VolumeSource{HostPath: &core.HostPathVolumeSource{Path: home, Type: &directory}}})
 	}
+	if w.Spec.WorkloadHotSwitch {
+		directory := core.HostPathDirectory
+		volumes = append(volumes, core.Volume{Name: "workload-selectors", VolumeSource: core.VolumeSource{HostPath: &core.HostPathVolumeSource{Path: path.Join(nodeBase, "workload-selectors"), Type: &directory}}})
+	}
 	if w.Spec.SharedReadOnlyHostPath != "" {
 		directory := core.HostPathDirectory
 		volumes = append(volumes, core.Volume{Name: "shared", VolumeSource: core.VolumeSource{HostPath: &core.HostPathVolumeSource{Path: w.Spec.SharedReadOnlyHostPath, Type: &directory}}})
@@ -204,6 +210,9 @@ func hostMounts(w *api.ResumablePod) []core.VolumeMount {
 	}
 	for i, mount := range workloadMounts(w) {
 		mounts = append(mounts, core.VolumeMount{Name: mountVolumeName(mount, i), MountPath: mount.MountPath, ReadOnly: mount.ReadOnly})
+	}
+	if w.Spec.WorkloadHotSwitch {
+		mounts = append(mounts, core.VolumeMount{Name: "workload-selectors", MountPath: api.WorkloadSelectorMountPath, ReadOnly: true})
 	}
 	if w.Spec.SharedReadOnlyHostPath != "" {
 		mounts = append(mounts, core.VolumeMount{Name: "shared", MountPath: api.SharedMountPath, ReadOnly: true})
@@ -236,6 +245,7 @@ func admittedDebugMount(w *api.ResumablePod, p *core.Pod, nodeBases ...string) b
 	}
 	return reflect.DeepEqual(p.Spec.Volumes, wantVolumes) && reflect.DeepEqual(p.Spec.Containers[0].VolumeMounts, wantMounts)
 }
+
 func validate(w *api.ResumablePod, nodeBases ...string) error {
 	if _, err := boxprovider.NormalizeWaitPorts(w.Spec.WaitPorts); err != nil {
 		return err
@@ -261,6 +271,9 @@ func validate(w *api.ResumablePod, nodeBases ...string) error {
 			return fmt.Errorf("mounts must not be empty when specified")
 		}
 		for i, mount := range w.Spec.Mounts {
+			if w.Spec.WorkloadHotSwitch && api.WorkloadSelectorMountConflict(mount.MountPath) {
+				return fmt.Errorf("mount %d overlaps the workload selector", i)
+			}
 			if _, err := homevolume.Path(nodeBase, mount.UID); err != nil {
 				return fmt.Errorf("mount %d UID: %w", i, err)
 			}
@@ -305,9 +318,15 @@ func validate(w *api.ResumablePod, nodeBases ...string) error {
 		(!path.IsAbs(host) || path.Clean(host) != host || host == "/" || len(host) > 4096 || strings.ContainsAny(host, "\x00\r\n")) {
 		return fmt.Errorf("debugReadOnlyHostPath must be a clean absolute directory path other than /")
 	}
-	if host := w.Spec.DebugReadWriteHostPath; host != "" &&
-		(w.Spec.DebugReadOnlyHostPath != "" || !path.IsAbs(host) || path.Clean(host) != host || host == "/" || len(host) > 4096 || strings.ContainsAny(host, "\x00\r\n")) {
-		return fmt.Errorf("debugReadWriteHostPath must be a clean absolute directory path other than /")
+	if host := w.Spec.DebugReadWriteHostPath; host != "" {
+		if w.Spec.DebugReadOnlyHostPath != "" || !path.IsAbs(host) || path.Clean(host) != host || host == "/" || len(host) > 4096 || strings.ContainsAny(host, "\x00\r\n") {
+			return fmt.Errorf("debugReadWriteHostPath must be a clean absolute directory path other than /")
+		}
+		if w.Spec.WorkloadHotSwitch {
+			if err := pathguard.Disjoint(host, filepath.Join(nodeBase, "workload-selectors")); err != nil {
+				return fmt.Errorf("writable debug host path conflicts with workload selector: %w", err)
+			}
+		}
 	}
 	if c.ImagePullPolicy != core.PullNever && (c.ImagePullPolicy != core.PullIfNotPresent || !pullableImage.MatchString(c.Image)) {
 		return fmt.Errorf("imagePullPolicy must be Never or IfNotPresent with an immutable repository@sha256:<digest> image")

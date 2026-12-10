@@ -19,25 +19,26 @@ var ErrNotReady = errors.New("current runtime is not ready")
 var ErrStaleVolume = errors.New("persistent volume identity changed")
 
 type Spec struct {
-	HTTPPort               int // Optional business port exposed directly through a Kubernetes Service.
-	Inventory              json.RawMessage
-	BoxID                  string
-	Image                  string
-	Config                 guestapi.Config
-	GuestIdentity          string  // Routing identity the Guest is bound to; empty for providers that do not use one.
-	CPU                    float64 // Optional CPU limit; zero leaves it unset.
-	MemoryMiB              int64   // Optional memory limit; zero leaves it unset.
-	NodeName               string
-	Namespace              string
-	GuestBinaryHostPath    string
-	SharedReadOnlyHostPath string
-	HarnessHostPath        string
-	DebugReadOnlyHostPath  string
-	DebugReadWriteHostPath string
-	PersistentHome         bool
-	HomeVolumeUID          string
-	Mounts                 []api.VolumeMount
-	Staged                 bool // Start guest control, but hold the configured workload until activation.
+	HTTPPort                 int // Optional business port exposed directly through a Kubernetes Service.
+	Inventory                json.RawMessage
+	BoxID                    string
+	Image                    string
+	Config                   guestapi.Config
+	GuestIdentity            string  // Routing identity the Guest is bound to; empty for providers that do not use one.
+	CPU                      float64 // Optional CPU limit; zero leaves it unset.
+	MemoryMiB                int64   // Optional memory limit; zero leaves it unset.
+	NodeName                 string
+	Namespace                string
+	GuestBinaryHostPath      string
+	WorkloadSelectorHostPath string
+	SharedReadOnlyHostPath   string
+	HarnessHostPath          string
+	DebugReadOnlyHostPath    string
+	DebugReadWriteHostPath   string
+	PersistentHome           bool
+	HomeVolumeUID            string
+	Mounts                   []api.VolumeMount
+	Staged                   bool // Start guest control, but hold the configured workload until activation.
 }
 
 // VolumeSpec identifies a node-local persistent HOME volume. UID is allocated

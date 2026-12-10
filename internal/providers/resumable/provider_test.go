@@ -46,6 +46,32 @@ func TestSharedDirectorySpecPropagation(t *testing.T) {
 	}
 }
 
+func TestWorkloadSelectorSpecPropagation(t *testing.T) {
+	p, spec, ctx := fixture(t)
+	spec.Config.WorkloadHotSwitch = true
+	h, err := p.Create(ctx, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &api.ResumablePod{}
+	if err := p.Client.Get(ctx, client.ObjectKey{Namespace: h.Namespace, Name: h.Name}, w); err != nil {
+		t.Fatal(err)
+	}
+	if !w.Spec.WorkloadHotSwitch {
+		t.Fatal("hot capability was not propagated")
+	}
+	spec.Config.WorkloadHotSwitch = false
+	if _, err := p.Create(ctx, spec); err == nil {
+		t.Fatal("reused Box with different hot capability")
+	}
+	spec.Config.WorkloadHotSwitch = true
+	spec.BoxID = "box-with-debug"
+	spec.DebugReadWriteHostPath = "/srv/shared/runtime/debug-homes"
+	if _, err := p.Create(ctx, spec); err != nil {
+		t.Fatalf("rejected writable debug mount: %v", err)
+	}
+}
+
 func TestPersistentHomeSpecPropagationAndReentryCheck(t *testing.T) {
 	p, s, ctx := fixture(t)
 	s.Config.Workspace = "/home/agent/workspace"

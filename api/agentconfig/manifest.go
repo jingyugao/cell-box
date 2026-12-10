@@ -27,7 +27,8 @@ type Metadata struct {
 }
 
 type Spec struct {
-	Agents Agents `json:"agents" yaml:"agents"`
+	Cmd    []string `json:"cmd,omitempty" yaml:"cmd,omitempty"`
+	Agents Agents   `json:"agents" yaml:"agents"`
 }
 
 type Agents struct {
@@ -36,6 +37,7 @@ type Agents struct {
 }
 
 type CodexConfig struct {
+	Port  *int       `json:"port,omitempty" yaml:"port,omitempty"`
 	Hooks CodexHooks `json:"hooks" yaml:"hooks"`
 }
 
@@ -72,6 +74,7 @@ func (h *CodexHooks) UnmarshalJSON(data []byte) error {
 }
 
 type ClaudeCodeConfig struct {
+	Port    *int            `json:"port,omitempty" yaml:"port,omitempty"`
 	Hooks   ClaudeCodeHooks `json:"hooks" yaml:"hooks"`
 	Plugins ClaudePlugins   `json:"plugins,omitempty" yaml:"plugins,omitempty"`
 }
@@ -141,26 +144,96 @@ func Parse(data []byte) (Manifest, error) {
 	if err := decodeStrict(data, &m); err != nil {
 		return Manifest{}, err
 	}
+	var raw struct {
+		Spec struct {
+			Cmd    json.RawMessage `json:"cmd"`
+			Agents struct {
+				Codex  map[string]json.RawMessage `json:"codex"`
+				Claude map[string]json.RawMessage `json:"claudeCode"`
+			} `json:"agents"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return Manifest{}, err
+	}
+	for _, port := range []json.RawMessage{raw.Spec.Agents.Codex["port"], raw.Spec.Agents.Claude["port"]} {
+		if port != nil && (m.APIVersion == Version1 || string(port) == "null") {
+			return Manifest{}, errors.New("invalid port declaration")
+		}
+	}
+	if raw.Spec.Cmd != nil && (m.APIVersion == Version1 || string(raw.Spec.Cmd) == "null") {
+		return Manifest{}, errors.New("invalid cmd declaration")
+	}
+	if raw.Spec.Cmd != nil {
+		var args []json.RawMessage
+		if err := json.Unmarshal(raw.Spec.Cmd, &args); err != nil {
+			return Manifest{}, errors.New("cmd must be an array of strings")
+		}
+		for i, arg := range args {
+			if len(arg) == 0 || arg[0] != '"' {
+				return Manifest{}, fmt.Errorf("cmd[%d] must be a string", i)
+			}
+		}
+	}
 	if err := m.Validate(); err != nil {
 		return Manifest{}, err
 	}
 	return m, nil
 }
 
-const maxHooksPerAgent = 64
+const (
+	Version1         = "agents.cellbox.io/v1alpha1"
+	Version2         = "agents.cellbox.io/v1alpha2"
+	maxHooksPerAgent = 64
+	// MaxCmdJSONBytes limits the JSON-encoded argv, including escaping.
+	MaxCmdJSONBytes = 1 << 20
+)
 
 var namePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 func (m Manifest) Validate() error {
-	if m.APIVersion != "agents.cellbox.io/v1alpha1" || m.Kind != "AgentConfiguration" {
+	if (m.APIVersion != Version1 && m.APIVersion != Version2) || m.Kind != "AgentConfiguration" {
 		return fmt.Errorf("unsupported agent manifest %q kind %q", m.APIVersion, m.Kind)
 	}
 	if !namePattern.MatchString(m.Metadata.Name) {
 		return fmt.Errorf("invalid metadata.name %q", m.Metadata.Name)
 	}
 	agents := m.Spec.Agents
-	if agents.Codex == nil && agents.ClaudeCode == nil {
+	if m.APIVersion == Version1 && agents.Codex == nil && agents.ClaudeCode == nil {
 		return errors.New("agent manifest requires at least one agent")
+	}
+	if m.APIVersion == Version1 && (m.Spec.Cmd != nil || (agents.Codex != nil && agents.Codex.Port != nil) || (agents.ClaudeCode != nil && agents.ClaudeCode.Port != nil)) {
+		return errors.New("cmd and port require v1alpha2")
+	}
+	if len(m.Spec.Cmd) > 128 {
+		return errors.New("cmd has too many arguments")
+	}
+	for _, arg := range m.Spec.Cmd {
+		if len(arg) > 8192 || strings.ContainsRune(arg, 0) {
+			return errors.New("invalid cmd argument")
+		}
+	}
+	encoded, err := json.Marshal(m.Spec.Cmd)
+	if err != nil || len(encoded) > MaxCmdJSONBytes {
+		return errors.New("JSON-encoded cmd exceeds size limit")
+	}
+	if len(m.Spec.Cmd) > 0 && (m.Spec.Cmd[0] == "." || !fs.ValidPath(m.Spec.Cmd[0]) || strings.ContainsAny(m.Spec.Cmd[0], "\\\x00\r\n")) {
+		return errors.New("cmd executable must be a relative release path")
+	}
+	var codexPort, claudePort *int
+	if agents.Codex != nil {
+		codexPort = agents.Codex.Port
+	}
+	if agents.ClaudeCode != nil {
+		claudePort = agents.ClaudeCode.Port
+	}
+	for _, port := range []*int{codexPort, claudePort} {
+		if port != nil && (*port < 1 || *port > 65535) {
+			return errors.New("agent port must be between 1 and 65535")
+		}
+	}
+	if codexPort != nil && claudePort != nil && *codexPort == *claudePort {
+		return errors.New("agent ports must be distinct")
 	}
 	if agents.Codex != nil {
 		h := agents.Codex.Hooks

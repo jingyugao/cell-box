@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"strconv"
@@ -201,5 +202,62 @@ func TestResumeGuestDoesNotFollowRedirect(t *testing.T) {
 	}
 	if got := requests.Load(); got != 1 {
 		t.Fatalf("guest requests = %d, want 1", got)
+	}
+}
+
+func TestCheckGuestHealth(t *testing.T) {
+	ip := "127.0.0.1"
+	listener, err := net.Listen("tcp", net.JoinHostPort(ip, strconv.Itoa(guestapi.Port)))
+	if err != nil {
+		t.Skipf("guest API test port unavailable: %v", err)
+	}
+	const instanceID = "guest-idle"
+	type observation struct {
+		status   int
+		identity string
+	}
+	var response atomic.Pointer[observation]
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/healthz" || r.Header.Get(guestapi.InstanceIDHeader) != instanceID {
+			t.Errorf("unexpected Guest health request: %s %s, identity %q", r.Method, r.URL.Path, r.Header.Get(guestapi.InstanceIDHeader))
+		}
+		got := response.Load()
+		if got.status == http.StatusTemporaryRedirect {
+			http.Redirect(w, r, "/redirected", got.status)
+			return
+		}
+		w.Header().Set(guestapi.InstanceIDHeader, got.identity)
+		w.WriteHeader(got.status)
+	})}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
+	workload := &api.ResumablePod{ObjectMeta: meta.ObjectMeta{Annotations: map[string]string{api.GuestIdentityAnnotation: instanceID}}}
+	execution := &api.Execution{PodIP: ip}
+	for _, tc := range []struct {
+		name      string
+		response  observation
+		unhealthy bool
+	}{
+		{"healthy", observation{http.StatusOK, instanceID}, false},
+		{"unhealthy", observation{http.StatusServiceUnavailable, instanceID}, true},
+		{"different instance", observation{http.StatusServiceUnavailable, "other-instance"}, false},
+		{"missing instance", observation{http.StatusServiceUnavailable, ""}, false},
+		{"unbound", observation{http.StatusConflict, ""}, false},
+		{"unexpected status", observation{http.StatusInternalServerError, instanceID}, false},
+		{"redirect", observation{http.StatusTemporaryRedirect, ""}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response.Store(&tc.response)
+			err := checkGuestHealth(t.Context(), workload, execution)
+			if (err == nil) != (tc.response.status == http.StatusOK) || errors.Is(err, ErrGuestUnhealthy) != tc.unhealthy {
+				t.Fatalf("checkGuestHealth() = %v, want unhealthy=%t for HTTP %d", err, tc.unhealthy, tc.response.status)
+			}
+		})
+	}
+	if err := server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkGuestHealth(t.Context(), workload, execution); err == nil || errors.Is(err, ErrGuestUnhealthy) {
+		t.Fatalf("unreachable Guest was classified as healthy or explicitly unhealthy: %v", err)
 	}
 }

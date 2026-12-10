@@ -1,13 +1,16 @@
 package service
 
 import (
+	"context"
+	"time"
+
 	api "github.com/jingyugao/cell-box/api/v1alpha1"
 	"github.com/jingyugao/cell-box/internal/boxprovider"
 	"github.com/jingyugao/cell-box/internal/catalog"
 	"github.com/jingyugao/cell-box/internal/guestapi"
 	"github.com/jingyugao/cell-box/internal/objectstorage"
+	"github.com/jingyugao/cell-box/internal/runtimecontrol"
 	"github.com/jingyugao/cell-box/internal/volumebackup"
-	"time"
 )
 
 type Profile struct {
@@ -31,8 +34,13 @@ type Profile struct {
 	SharedReadOnlyHostPath string   `json:"sharedReadOnlyHostPath,omitempty"`
 	HarnessHostPath        string   `json:"harnessHostPath,omitempty"`
 	// HarnessRepository is the operator-controlled source for Harness images.
-	HarnessRepository      string `json:"harnessRepository,omitempty"`
-	DebugReadOnlyHostPath  string `json:"debugReadOnlyHostPath,omitempty"`
+	HarnessRepository string `json:"harnessRepository,omitempty"`
+	// WorkloadHotSwitch explicitly admits the control-plane workload protocol.
+	WorkloadHotSwitch     bool   `json:"workloadHotSwitch,omitempty"`
+	DebugReadOnlyHostPath string `json:"debugReadOnlyHostPath,omitempty"`
+	// With WorkloadHotSwitch, use the canonical absolute host path, disjoint
+	// from workload-selectors under nodeBase or local-runsc dataDir.
+	// Operators must avoid symlink and bind-mount aliases.
 	DebugReadWriteHostPath string `json:"debugReadWriteHostPath,omitempty"`
 	// PersistentHome records the immutable storage layout, not an operator
 	// switch. Config validation enables it for new resumable and local-runsc
@@ -45,7 +53,9 @@ type Profile struct {
 	Guest     guestapi.Config `json:"guest"`
 }
 type Config struct {
-	CatalogBuilder catalog.Builder `json:"-"`
+	CatalogBuilder       catalog.Builder                                      `json:"-"`
+	AttachRuntimeJournal func(context.Context, *runtimecontrol.Journal) error `json:"-"`
+	NodeBase             string                                               `json:"-"`
 	// ClientID selects a data namespace; it is not an authenticated identity.
 	ClientID                  string               `json:"clientId,omitempty"`
 	ObjectStorage             objectstorage.Config `json:"objectStorage,omitempty"`
@@ -91,6 +101,7 @@ type Capabilities struct {
 	MountedWorkloadSetup bool   `json:"mountedWorkloadSetup,omitempty"`
 	MountedReleaseTools  bool   `json:"mountedReleaseTools,omitempty"`
 	WorkloadReleases     bool   `json:"workloadReleases,omitempty"`
+	WorkloadHotSwitch    bool   `json:"workloadHotSwitch,omitempty"`
 	SharedDirectory      bool   `json:"sharedDirectory,omitempty"`
 	MountedToolRuntime   bool   `json:"mountedToolRuntime,omitempty"`
 	MountedDebugHome     bool   `json:"mountedDebugHome,omitempty"`

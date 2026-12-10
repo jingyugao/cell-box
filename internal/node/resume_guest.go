@@ -21,6 +21,44 @@ import (
 
 const resumeGuestTimeout = 3 * time.Second
 
+// checkGuestHealth reads the Guest status at an IP already confirmed by CRI.
+func checkGuestHealth(ctx context.Context, w *api.ResumablePod, execution *api.Execution) error {
+	instanceID, err := guestInstanceID(w)
+	if err != nil {
+		return err
+	}
+	if instanceID == "" {
+		return fmt.Errorf("Guest health check requires an instance ID")
+	}
+	endpoint, err := resumeGuestURL(execution.PodIP, "/healthz")
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set(guestapi.InstanceIDHeader, instanceID)
+	client := newResumeGuestClient()
+	defer client.CloseIdleConnections()
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("Guest health request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.Header.Get(guestapi.InstanceIDHeader) != instanceID {
+		return fmt.Errorf("Guest health response did not confirm the instance (HTTP %d)", resp.StatusCode)
+	}
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return nil
+	case http.StatusServiceUnavailable:
+		return ErrGuestUnhealthy
+	default:
+		return fmt.Errorf("Guest health request returned HTTP %d", resp.StatusCode)
+	}
+}
+
 // BindGuestIdentity binds a fresh cold execution before recovery is advertised
 // as Running. Repeating the same identity is idempotent; another identity is
 // rejected by the Guest before it can accept application requests.
@@ -33,11 +71,10 @@ func (b *Backend) BindGuestIdentity(ctx context.Context, w *api.ResumablePod, p 
 	if err != nil {
 		return err
 	}
-	endpoint, err := resumeGuestURL(actual.PodIP)
+	endpoint, err := resumeGuestURL(actual.PodIP, "/v1/identity")
 	if err != nil {
 		return err
 	}
-	endpoint = strings.TrimSuffix(endpoint, "/v1/unquiesce") + "/v1/identity"
 	data, err := json.Marshal(guestapi.IdentityRequest{InstanceID: id})
 	if err != nil {
 		return err
@@ -81,7 +118,7 @@ func (b *Backend) ResumeGuest(ctx context.Context, w *api.ResumablePod, p *core.
 	// The guest endpoint is addressed through the exact Pod IP just confirmed
 	// by CRI. Disable proxy discovery and redirects so credentials or commands
 	// can never be routed to another endpoint.
-	endpoint, err := resumeGuestURL(actual.PodIP)
+	endpoint, err := resumeGuestURL(actual.PodIP, "/v1/unquiesce")
 	if err != nil {
 		return err
 	}
@@ -91,25 +128,15 @@ func (b *Backend) ResumeGuest(ctx context.Context, w *api.ResumablePod, p *core.
 	if err != nil {
 		return fmt.Errorf("create guest resume request")
 	}
-	instanceID := w.Annotations[api.GuestIdentityAnnotation]
-	if instanceID == "" { // Boxes created before the identity left the command line.
-		var err error
-		if instanceID, err = guestapi.InstanceIDFromArgs(w.Spec.Container.Args); err != nil {
-			return err
-		}
+	instanceID, err := guestInstanceID(w)
+	if err != nil {
+		return err
 	}
 	if instanceID != "" {
 		req.Header.Set(guestapi.InstanceIDHeader, instanceID)
 	}
-	transport := &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: resumeGuestTimeout, KeepAlive: 30 * time.Second}).DialContext}
-	client := &http.Client{
-		Transport: transport,
-		Timeout:   resumeGuestTimeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	defer transport.CloseIdleConnections()
+	client := newResumeGuestClient()
+	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("guest resume request failed")
@@ -120,6 +147,24 @@ func (b *Backend) ResumeGuest(ctx context.Context, w *api.ResumablePod, p *core.
 	}
 	w.Status.Execution = actual
 	return nil
+}
+
+func guestInstanceID(w *api.ResumablePod) (string, error) {
+	if id := w.Annotations[api.GuestIdentityAnnotation]; id != "" {
+		return id, nil
+	}
+	// Boxes created before the identity left the command line.
+	return guestapi.InstanceIDFromArgs(w.Spec.Container.Args)
+}
+
+func newResumeGuestClient() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: resumeGuestTimeout, KeepAlive: 30 * time.Second}).DialContext},
+		Timeout:   resumeGuestTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 // ConfirmExecution verifies the supplied Pod execution against local CRI state
@@ -185,10 +230,10 @@ func resumeGuestExpectedExecution(w *api.ResumablePod, p *core.Pod) (*api.Execut
 
 // Keep URL construction local and strict if this endpoint is ever moved to a
 // separately configured guest port.
-func resumeGuestURL(ip string) (string, error) {
+func resumeGuestURL(ip, path string) (string, error) {
 	parsed := net.ParseIP(ip)
 	if parsed == nil {
 		return "", fmt.Errorf("guest IP is invalid")
 	}
-	return "http://" + net.JoinHostPort(parsed.String(), strconv.Itoa(guestapi.Port)) + "/v1/unquiesce", nil
+	return "http://" + net.JoinHostPort(parsed.String(), strconv.Itoa(guestapi.Port)) + path, nil
 }

@@ -44,6 +44,37 @@ components:
         denied, 404 missing or not owned, 409 conflict/busy/stale generation, 410 expired result or operation, 422
         unsupported, 502 runtime failure, 504 timeout, or UNKNOWN_OUTCOME when an accepted operation has no confirmed result.'
   schemas:
+    WorkloadStatus:
+      type: object
+      required: [desiredRevision, activeRevision, previousRevision, state, requestId, error]
+      properties:
+        desiredRevision: {type: string, description: Requested revision, or the initial pin before any request.}
+        activeRevision: {type: string, description: Active selection published after Guest reconciliation. Initially the template pin.}
+        previousRevision: {type: string}
+        state: {type: string, enum: [idle, switching, ready, rolling_back, failed]}
+        requestId: {type: string}
+        error:
+          nullable: true
+          type: object
+          required: [code, message]
+          properties:
+            code: {type: string}
+            message: {type: string}
+        restored: {type: boolean, description: The failed attempt restored the managed configuration and verified the previous workload.}
+        rollbackError:
+          type: object
+          description: The Guest reported a recovery failure. Further switches are denied while this condition persists.
+          required: [code, message]
+          properties:
+            code: {type: string}
+            message: {type: string}
+        previousRollbackError:
+          type: object
+          description: Diagnostic from a failed restart of the previous revision before recovery of an already committed candidate.
+          required: [code, message]
+          properties:
+            code: {type: string}
+            message: {type: string}
     Template:
       additionalProperties: false
       description: Client-owned template family. Revisions contain immutable build configuration.
@@ -434,6 +465,13 @@ components:
           description: Independent per-Box platform tools on the shared read-only mount.
         workloadReleases:
           type: boolean
+        workloadHotSwitch:
+          type: boolean
+          description: >-
+            Profile explicitly admits the workload control protocol. Guest readiness and process rollback are pending.
+            When a writable debug host path is configured, it and the selector directory under Kubernetes nodeBase
+            or local-runsc dataDir must be canonical, disjoint absolute host paths. Cellbox checks equality and
+            parent-child overlap lexically. Operators must use the real host paths and avoid symlink and bind-mount aliases.
         sharedDirectory:
           type: boolean
           description: A profile-owned shared directory is mounted read-only at /var/lib/cellbox/shared.
@@ -1569,14 +1607,49 @@ paths:
         default:
           $ref: '#/components/responses/Error'
   /v1/boxes/{id}/workload:
+    get:
+      operationId: getBoxWorkload
+      description: >-
+        Read persisted control-plane status. activeRevision is initially the template pin and is updated after Guest reconciliation.
+        idle records the initial selection. switching and rolling_back are nonterminal.
+        ready means the Guest confirmed the candidate and Cellbox published the selection.
+        failed includes the operation error. restored confirms rollback to the previous workload.
+        rollbackError gives the additional recovery failure and blocks further switches.
+        Communication failures leave the request nonterminal while Cellbox retries Guest reconciliation.
+        Query with requestId after a canceled request, timeout or lost response, and poll until terminal.
+        A 404 means no durable intent was found at the time of the query.
+      parameters:
+      - {in: path, name: id, required: true, schema: {type: string}}
+      - {in: query, name: requestId, schema: {type: string, pattern: '^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$'}}
+      responses:
+        "200":
+          description: Persisted workload status
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkloadStatus'}
+        default: {$ref: '#/components/responses/Error'}
     put:
       operationId: updateBoxWorkload
-      description: Start the selected mounted revision as the Box workload. An already running matching revision is reused. A Box with a pinned Harness rejects a different revision.
+      description: >-
+        Omit both expectedRevision and requestId for the legacy revision-only request and its 204 response.
+        On hot-switch profiles the legacy request can reuse or restart the pinned selection when it is still active.
+        Supplying either control field requires both fields and a valid revision.
+        Hot switching requires an explicitly enabled mounted profile with a pinned initial revision.
+        expectedRevision compares to activeRevision. A repeated requestId with the same target returns its persisted result.
+        A different target for the same requestId, a conflicting expectedRevision, or an unresolved operation returns 409.
+        The Guest preflights the explicit v1alpha2 candidate before stopping the old Supervisor.
+        The handoff can interrupt service. A candidate with cmd must create the file pointed to by CELLBOX_WORKLOAD_READY_FILE
+        within the readiness deadline. The Guest allocates a fresh path for every launch. An idle candidate is ready after its
+        managed settings are installed. Running health checks for a committed idle workload wait for the Guest
+        management port. Listening ports alone do not prove candidate readiness.
+        Initial pin activation retains the existing setup and launch contract. A revision committed by this protocol uses the
+        ready-file contract on subsequent starts.
+        A failed candidate is stopped, managed settings are restored, and the previous workload is restarted and verified.
+        A lost response or client cancellation can leave the outcome unknown to the caller. Use GET with requestId.
+        An unconfirmed attempt is reconciled to the previous selection unless Cellbox recorded a durable commit.
+        Once recorded, the commit is used for reconciliation across communication failures and restarts.
       parameters:
-      - in: path
-        name: id
-        required: true
-        schema: { type: string }
+      - {in: path, name: id, required: true, schema: {type: string}}
       requestBody:
         required: true
         content:
@@ -1586,11 +1659,22 @@ paths:
               required: [revision]
               additionalProperties: false
               properties:
-                revision: { type: string, pattern: '^[0-9a-f]{64}$' }
+                revision: {type: string, pattern: '^[0-9a-f]{64}$'}
+                expectedRevision: {type: string, pattern: '^[0-9a-f]{64}$'}
+                requestId: {type: string, pattern: '^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$'}
       responses:
-        "204": { description: Workload process started or already running }
-        default:
-          $ref: '#/components/responses/Error'
+        "200":
+          description: Existing requestId and target; current status of that request
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkloadStatus'}
+        "202":
+          description: Intent persisted; inspect returned state and poll GET if nonterminal
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkloadStatus'}
+        "204": {description: Legacy workload request started or reused}
+        default: {$ref: '#/components/responses/Error'}
   /v1/boxes/{id}/execs:
     post:
       description: result.execId identifies the execution. Outcome may be unknown
@@ -2253,7 +2337,7 @@ paths:
                 buildCommand: {type: string, maxLength: 65536}
                 runCommand: {type: string, maxLength: 65536, description: One literal docker run command parsed using the existing image run-command contract.}
                 harnessImage: {type: string, description: Immutable repository@sha256 reference within the profile's trusted harnessRepository. Installs the Harness into the shared mount and pins its bundle digest. Mutually exclusive with harnessRevision.}
-                harnessRevision: {type: string, pattern: '^[0-9a-f]{64}$', description: Selects the launch entry in an already published release. Use either harnessRevision or harnessImage on a mounted Guest or local-runsc profile.}
+                harnessRevision: {type: string, pattern: '^[0-9a-f]{64}$', description: Selects an already published release. AgentConfiguration agents.cellbox.io/v1alpha2 supports optional spec.cmd argv (a release-relative executable whose file and every directory from the release root have execute bits for owner and group and other and no extended access ACL; absent or empty means idle; JSON-encoded argv is limited to 1048576 bytes) and optional distinct spec.agents.codex.port and spec.agents.claudeCode.port values from 1 to 65535. The cmd is a trusted product supervisor responsible for forwarding termination and waiting for its children. Cellbox stops the active cmd process group and observes the direct cmd exit; it does not recover descendants left after cmd exits or that leave the group. Ports declare local interfaces and do not start processes. v1alpha1 continues to use launch. Use either harnessRevision or harnessImage on a mounted Guest or local-runsc profile.}
                 platform: {type: string}
                 warmSlots: {type: integer, minimum: 0, maximum: 1024}
       responses:

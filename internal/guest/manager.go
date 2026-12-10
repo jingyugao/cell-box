@@ -71,6 +71,7 @@ type guestManager struct {
 	busy            int
 	processMu       sync.Mutex
 	process         *os.Process
+	processDone     <-chan struct{}
 	command         []string
 }
 
@@ -142,6 +143,10 @@ func ServeManaged(cfg guestapi.Config, self string, staged bool) error {
 }
 
 func (m *guestManager) forward(w http.ResponseWriter, r *http.Request, tool bool) {
+	if r.URL.Path == "/__worker/ready" {
+		http.NotFound(w, r)
+		return
+	}
 	change := lifecycleChange(r) || r.Method == "POST" && r.URL.Path == "/v1/restore"
 	if change {
 		m.change.RLock()
@@ -294,13 +299,17 @@ func (m *guestManager) install(binary, revision string) error {
 	go func() { _ = cmd.Wait(); close(g.done) }()
 	g.proxy = &httputil.ReverseProxy{Director: func(r *http.Request) { r.URL.Scheme = "http"; r.URL.Host = "worker" }, Transport: g.transport}
 	client := &http.Client{Transport: g.transport, Timeout: 300 * time.Millisecond}
-	deadline := time.Now().Add(5 * time.Second)
+	wait := 5 * time.Second
+	if m.cfg.WorkloadHotSwitch && !m.staged {
+		wait += workloadReadyTimeout + 6*time.Second
+	}
+	deadline := time.Now().Add(wait)
 	for time.Now().Before(deadline) && g.alive() {
-		res, e := client.Get("http://worker/healthz")
+		res, e := client.Get("http://worker/__worker/ready")
 		if e == nil {
 			io.Copy(io.Discard, io.LimitReader(res.Body, 1024))
 			res.Body.Close()
-			if res.StatusCode == 200 && res.Header.Get("X-Cellbox-Worker-ABI") == workerABI {
+			if res.StatusCode == http.StatusOK && res.Header.Get("X-Cellbox-Worker-ABI") == workerABI && res.Header.Get("X-Cellbox-Process-Control") == supervisorCapability {
 				m.mu.Lock()
 				old := m.current
 				m.current = g

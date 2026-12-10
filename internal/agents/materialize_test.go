@@ -2,6 +2,7 @@ package agents
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -405,5 +406,119 @@ func TestMaterializeRefusesUnsafeExistingDestination(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestValidateReleaseCommand(t *testing.T) {
+	m, err := agentconfig.Parse([]byte(`{"apiVersion":"agents.cellbox.io/v1alpha2","kind":"AgentConfiguration","metadata":{"name":"test"},"spec":{"cmd":["bin/nested/app","a b"]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if err := os.Chmod(root, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "bin/nested"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	entry := filepath.Join(root, "bin/nested/app")
+	if err := os.WriteFile(entry, nil, 0555); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRelease(m, root); err != nil {
+		t.Fatal(err)
+	}
+	// A named ACL user can lack execute permission even when all mode bits
+	// appear executable. Construct a Linux POSIX access ACL without setfacl.
+	acl := make([]byte, 4+5*8)
+	binary.LittleEndian.PutUint32(acl, 2)
+	for i, e := range []struct {
+		tag, perm uint16
+		id        uint32
+	}{
+		{1, 5, ^uint32(0)}, {2, 4, uint32(os.Getuid() + 10000)},
+		{4, 5, ^uint32(0)}, {16, 5, ^uint32(0)}, {32, 5, ^uint32(0)},
+	} {
+		p := acl[4+i*8:]
+		binary.LittleEndian.PutUint16(p, e.tag)
+		binary.LittleEndian.PutUint16(p[2:], e.perm)
+		binary.LittleEndian.PutUint32(p[4:], e.id)
+	}
+	if err := unix.Setxattr(entry, "system.posix_acl_access", acl, 0); err == nil {
+		if err := ValidateRelease(m, root); err == nil {
+			t.Error("accepted command with an extended ACL")
+		}
+		if err := unix.Removexattr(entry, "system.posix_acl_access"); err != nil {
+			t.Fatal(err)
+		}
+	} else if err != unix.ENOTSUP && err != unix.EOPNOTSUPP {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{root, filepath.Join(root, "bin"), filepath.Join(root, "bin/nested")} {
+		for _, mode := range []os.FileMode{0700, 0745, 0754, 0655} {
+			if err := os.Chmod(dir, mode); err != nil {
+				t.Fatal(err)
+			}
+			if err := ValidateRelease(m, root); err == nil {
+				t.Errorf("accepted directory %s mode %04o", dir, mode)
+			}
+		}
+		if err := os.Chmod(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Setxattr(dir, "system.posix_acl_access", acl, 0); err == nil {
+			if err := ValidateRelease(m, root); err == nil {
+				t.Errorf("accepted directory %s with an extended ACL", dir)
+			}
+			if err := unix.Removexattr(dir, "system.posix_acl_access"); err != nil {
+				t.Fatal(err)
+			}
+		} else if err != unix.ENOTSUP && err != unix.EOPNOTSUPP {
+			t.Fatal(err)
+		} else {
+			t.Logf("directory ACL unsupported for %s: %v", dir, err)
+		}
+		if err := os.Chmod(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ValidateRelease(m, root); err != nil {
+		t.Fatalf("normal directories rejected: %v", err)
+	}
+	for _, mode := range []os.FileMode{0544, 0454, 0445, 0554} {
+		if err := os.Chmod(entry, mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateRelease(m, root); err == nil {
+			t.Errorf("accepted command mode %04o", mode)
+		}
+	}
+	if err := os.Chmod(entry, 0444); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRelease(m, root); err == nil {
+		t.Error("accepted non-executable")
+	}
+	if err := os.Remove(entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(entry, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRelease(m, root); err == nil {
+		t.Error("accepted directory")
+	}
+	if err := os.Remove(entry); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, nil, 0555); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRelease(m, root); err == nil {
+		t.Error("accepted symlink escape")
 	}
 }

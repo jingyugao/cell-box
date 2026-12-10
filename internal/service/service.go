@@ -50,6 +50,7 @@ type Service struct {
 	wg           sync.WaitGroup
 	mu           sync.Mutex
 	admissions   keyedLocks
+	workloads    keyedLocks
 	observerMu   sync.Mutex
 	runtimeFeeds map[string]*runtimeFeed
 	streams      map[string]activeStream
@@ -69,10 +70,8 @@ func (s *Service) RuntimeObjects() objectstorage.Objects { return s.objects }
 
 func (s *Service) CheckpointStore() inventory.CheckpointStore { return s.store }
 
-// RuntimeJournal uses the same database as operations and metadata, with commits
-// in memory and a log until they reach it. Call it once, before runtime workers
-// start, and stop the runtime synchronizer before closing the service.
-func (s *Service) RuntimeJournal(ctx context.Context) (*runtimecontrol.Journal, error) {
+// openRuntimeJournal borrows the service store before runtime workers start.
+func (s *Service) openRuntimeJournal(ctx context.Context) (*runtimecontrol.Journal, error) {
 	journal, err := runtimecontrol.OpenRelaxedJournal(ctx, s.store.relaxed, s.store.db, filepath.Join(s.store.dir, "runtime-journal.log"))
 	if err != nil {
 		return nil, err
@@ -164,14 +163,24 @@ func NewContext(parent context.Context, config Config, providers map[string]boxp
 		store.Close()
 		return nil, err
 	}
+	if attach := config.AttachRuntimeJournal; attach != nil {
+		journal, err := s.openRuntimeJournal(ctx)
+		if err == nil {
+			err = attach(ctx, journal)
+		}
+		if err != nil {
+			return nil, errors.Join(err, s.Close())
+		}
+	}
+	if err := s.recoverWorkloads(ctx); err != nil {
+		return nil, errors.Join(err, s.Close())
+	}
 	if err := s.pruneMetadata(time.Now().UTC()); err != nil {
-		cancel()
-		s.catalog.Close()
-		store.Close()
-		return nil, err
+		return nil, errors.Join(err, s.Close())
 	}
 	s.startRetention()
 	s.startRuntimeObservers()
+	s.startWorkloadReconciliation()
 	return s, nil
 }
 func (s *Service) Done() <-chan struct{} { return s.ctx.Done() }
@@ -239,6 +248,7 @@ func profileCapabilities(p Profile) Capabilities {
 		c.MountedGuest = p.GuestBinaryHostPath != ""
 		c.SharedDirectory = p.SharedReadOnlyHostPath != ""
 		c.WorkloadReleases = c.SharedDirectory && p.Guest.Env[guestapi.WorkloadReleasesEnv] != ""
+		c.WorkloadHotSwitch = c.WorkloadReleases && p.WorkloadHotSwitch
 		c.MountedWorkloadSetup = c.WorkloadReleases && p.Guest.Env[guestapi.WorkloadSetupEnv] == "true"
 		c.PlatformReleases = c.WorkloadReleases && p.Guest.Env[guestapi.PlatformReleasesEnv] != ""
 		c.MountedReleaseTools = c.WorkloadReleases && p.AutoTrustImportedImages && p.Guest.Env[guestapi.ReleaseToolsEnv] != ""
@@ -626,6 +636,9 @@ func projectRuntimeObservation(ctx context.Context, current *boxRecord, ob boxpr
 
 func (s *Service) connection(ctx context.Context, b boxRecord) (boxprovider.Connection, error) {
 	p := s.providers[b.Profile.Provider]
+	if p == nil {
+		return boxprovider.Connection{}, fmt.Errorf("provider %s is not configured for Box %s", b.Profile.Provider, b.Box.ID)
+	}
 	if cached, ok := p.(boxprovider.CachedGuestProvider); ok && b.GuestIdentity != "" {
 		conn, err := cached.CachedGuestForExecution(ctx, b.Handle, b.ExecutionID)
 		if errors.Is(err, boxprovider.ErrStaleExecution) {
@@ -849,11 +862,21 @@ func (s *Service) provision(ctx context.Context, id string) (Box, error) {
 	if err != nil {
 		return Box{}, err
 	}
+	if err := s.ensureWorkloadSelector(ctx, b); err != nil {
+		return Box{}, err
+	}
 	if err := s.prepareBoxVolume(ctx, b); err != nil {
 		return Box{}, err
 	}
 	createStarted := time.Now()
-	handle, err := s.providers[b.Profile.Provider].Create(ctx, runtimeSpec(b))
+	spec := runtimeSpec(b)
+	if spec.Config.WorkloadHotSwitch && b.Profile.Provider == "local-runsc" {
+		spec.WorkloadSelectorHostPath, err = filepath.Abs(filepath.Join(s.selectorBase(b.Profile), "workload-selectors"))
+		if err != nil {
+			return Box{}, err
+		}
+	}
+	handle, err := s.providers[b.Profile.Provider].Create(ctx, spec)
 	runtimeTiming(id, "cellbox.create_runtime", createStarted, err)
 	if err != nil {
 		return Box{}, err

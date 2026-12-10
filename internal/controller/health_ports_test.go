@@ -2,10 +2,14 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"testing"
 	"time"
 
 	api "github.com/jingyugao/cell-box/api/v1alpha1"
+	"github.com/jingyugao/cell-box/internal/boxprovider"
+	"github.com/jingyugao/cell-box/internal/guestapi"
 	"github.com/jingyugao/cell-box/internal/node"
 	"github.com/jingyugao/cell-box/internal/runtimecontrol"
 	core "k8s.io/api/core/v1"
@@ -24,6 +28,9 @@ type portHealthRuntime struct {
 	eventReady  chan struct{}
 	waitCalls   int
 	healthCalls int
+	healthPorts []int
+	listening   []int
+	guestHealth error
 }
 
 func (f *portHealthRuntime) CheckPortsListening(_ context.Context, w *api.ResumablePod, p *core.Pod) (*api.Execution, error) {
@@ -47,12 +54,105 @@ func (f *portHealthRuntime) WaitPortsListening(ctx context.Context, w *api.Resum
 	}
 }
 
-func (f *portHealthRuntime) CheckHealth(context.Context, *api.ResumablePod, *core.Pod) error {
+func (f *portHealthRuntime) CheckHealth(_ context.Context, w *api.ResumablePod, _ *core.Pod, idle bool) error {
 	f.healthCalls++
+	f.healthPorts = slices.Clone(w.Spec.WaitPorts)
+	if len(f.listening) != 0 {
+		for _, port := range w.Spec.WaitPorts {
+			if !slices.Contains(f.listening, port) {
+				return node.ErrPortsNotListening
+			}
+		}
+		if idle {
+			return f.guestHealth
+		}
+		return nil
+	}
 	if f.ready {
 		return nil
 	}
 	return node.ErrPortsNotListening
+}
+
+func TestRunningIdleWorkloadUsesGuestHealthPort(t *testing.T) {
+	r, _, w := fixture(t)
+	prepareResumeFixture(t, r, w, "Running")
+	w.Spec.WorkloadHotSwitch = true
+	w.Spec.WaitPorts = []int{4500, guestapi.Port}
+	w.Labels = map[string]string{api.BoxIDLabel: "box-idle"}
+	ctx := t.Context()
+	if err := r.Update(ctx, w); err != nil {
+		t.Fatal(err)
+	}
+	local := runtimecontrol.New(r.Client)
+	backend := &portHealthRuntime{listening: []int{guestapi.Port}}
+	workload := boxprovider.WorkloadHealth{Generation: 1}
+	h := &HealthChecker{Reconciler: r, WorkloadHealth: func(_ context.Context, id string) boxprovider.WorkloadHealth {
+		if id != "box-idle" {
+			t.Fatalf("read workload health for %q", id)
+		}
+		return workload
+	}}
+	key := client.ObjectKeyFromObject(w)
+	failures := make(map[types.NamespacedName]healthFailure)
+	stale := h.checkResource(ctx, backend, w)
+	for range 2 {
+		h.recordHealthResult(ctx, local, failures, stale)
+	}
+	workload = boxprovider.WorkloadHealth{Generation: 2, Idle: true}
+	h.recordHealthResult(ctx, local, failures, stale)
+	for range 3 {
+		h.recordHealthResult(ctx, local, failures, h.checkResource(ctx, backend, w))
+	}
+	if err := r.Get(ctx, key, w); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(backend.healthPorts, []int{guestapi.Port}) || w.Status.Phase != "Running" ||
+		!slices.Equal(w.Spec.WaitPorts, []int{4500, guestapi.Port}) {
+		t.Fatalf("idle health used ports %v, spec=%v, phase=%s", backend.healthPorts, w.Spec.WaitPorts, w.Status.Phase)
+	}
+	workload = boxprovider.WorkloadHealth{Generation: 3}
+	result := h.checkResource(ctx, backend, w)
+	if !slices.Equal(backend.healthPorts, w.Spec.WaitPorts) || result.err != node.ErrPortsNotListening {
+		t.Fatalf("command workload did not restore its configured checks: %v, %v", backend.healthPorts, result.err)
+	}
+	workload = boxprovider.WorkloadHealth{Generation: 4, Idle: true}
+	backend.guestHealth = node.ErrGuestUnhealthy
+	idleFailure := h.checkResource(ctx, backend, w.DeepCopy())
+	workload.Generation++
+	h.recordHealthResult(ctx, local, failures, idleFailure)
+	if failures[key].count != 0 {
+		t.Fatal("previous generation's Guest failure was counted")
+	}
+	workload.Switching = true
+	h.recordHealthResult(ctx, local, failures, h.checkResource(ctx, backend, w.DeepCopy()))
+	if failures[key].count != 0 {
+		t.Fatal("Guest failure during a switch was counted")
+	}
+	workload.Switching = false
+	h.recordHealthResult(ctx, local, failures, h.checkResource(ctx, backend, w.DeepCopy()))
+	backend.guestHealth = errors.New("Guest instance could not be confirmed")
+	h.recordHealthResult(ctx, local, failures, h.checkResource(ctx, backend, w.DeepCopy()))
+	if failures[key].count != 0 {
+		t.Fatal("unavailable observation did not clear consecutive failures")
+	}
+	backend.guestHealth = node.ErrGuestUnhealthy
+	for count := 1; count <= 3; count++ {
+		h.recordHealthResult(ctx, local, failures, h.checkResource(ctx, backend, w.DeepCopy()))
+		if err := r.Get(ctx, key, w); err != nil {
+			t.Fatal(err)
+		}
+		want := "Running"
+		if count == 3 {
+			want = "Failed"
+		}
+		if w.Status.Phase != want || failures[key].count != count {
+			t.Fatalf("Guest failure %d: phase=%s, want %s, count=%d", count, w.Status.Phase, want, failures[key].count)
+		}
+	}
+	if w.Status.Message != node.ErrGuestUnhealthy.Error() {
+		t.Fatalf("unexpected failure message: %q", w.Status.Message)
+	}
 }
 
 func (*portHealthRuntime) InvalidateSnapshot(context.Context, *api.ResumablePod) error { return nil }
@@ -341,6 +441,18 @@ func TestRestoringHealthFailuresDoNotCarryIntoRunning(t *testing.T) {
 	current.Status.Since = meta.Now()
 	if err := r.Status().Update(ctx, current); err != nil {
 		t.Fatal(err)
+	}
+	hot := current.DeepCopy()
+	hot.Spec.WorkloadHotSwitch = true
+	hot.Labels = map[string]string{api.BoxIDLabel: "box-switching"}
+	h.WorkloadHealth = func(_ context.Context, id string) boxprovider.WorkloadHealth {
+		return boxprovider.WorkloadHealth{Switching: id == "box-switching"}
+	}
+	for range 4 {
+		h.recordHealthResult(ctx, local, failures, healthResult{resource: hot, err: node.ErrPortsNotListening})
+	}
+	if _, exists := failures[key]; exists {
+		t.Fatal("counted intentional port interruption during workload switch")
 	}
 	for count := 1; count <= 3; count++ {
 		current = &api.ResumablePod{}

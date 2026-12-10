@@ -7,6 +7,13 @@ import (
 	"github.com/jingyugao/cell-box/internal/guestapi"
 )
 
+// WorkloadHealth describes the current workload for running port checks.
+type WorkloadHealth struct {
+	Generation int64
+	Switching  bool
+	Idle       bool
+}
+
 // NormalizeWaitPorts returns the requested TCP ports in a stable order.
 // An omitted list waits for the Guest management listener.
 func NormalizeWaitPorts(ports []int) ([]int, error) {

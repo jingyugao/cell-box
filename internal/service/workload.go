@@ -12,12 +12,25 @@ import (
 
 func (s *Service) updateWorkload(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		Revision string `json:"revision"`
+		Revision         string          `json:"revision"`
+		ExpectedRevision json.RawMessage `json:"expectedRevision"`
+		RequestID        json.RawMessage `json:"requestId"`
 	}
-	if err := decodeOptionalLimit(w, r, &input, 256); err != nil {
+	if err := decodeOptionalLimit(w, r, &input, 4096); err != nil {
 		fail(w, err)
 		return
 	}
+	if input.ExpectedRevision != nil || input.RequestID != nil {
+		var expected, requestID string
+		if len(input.ExpectedRevision) == 0 || len(input.RequestID) == 0 || string(input.ExpectedRevision) == "null" || string(input.RequestID) == "null" || json.Unmarshal(input.ExpectedRevision, &expected) != nil || json.Unmarshal(input.RequestID, &requestID) != nil {
+			fail(w, apiError("INVALID_REQUEST", "revision, expectedRevision and a valid requestId are required"))
+			return
+		}
+		s.switchWorkload(w, r, input.Revision, &expected, requestID)
+		return
+	}
+	unlock := s.workloads.lock(r.PathValue("id"))
+	defer unlock()
 	// A running exec or an open conversation does not prevent a workload switch.
 	b, release, err := s.beginIOWithPolicy(clientID(r), r.PathValue("id"), true)
 	if err != nil {
@@ -25,6 +38,15 @@ func (s *Service) updateWorkload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
+	status, err := loadWorkload(r.Context(), s.store.db, b)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if status.blocksSwitch() {
+		fail(w, apiError("CONFLICT", "A workload operation is in progress or requires recovery"))
+		return
+	}
 	if b.Profile.Guest.Env[guestapi.WorkloadReleasesEnv] == "" {
 		fail(w, apiError("UNSUPPORTED_CAPABILITY", "Box profile does not configure mounted workload releases"))
 		return
@@ -33,7 +55,9 @@ func (s *Service) updateWorkload(w http.ResponseWriter, r *http.Request) {
 		fail(w, apiError("CONFLICT", "This Box pins a Harness revision. Create a Box from the target template revision to change it."))
 		return
 	}
-	body, _ := json.Marshal(input)
+	body, _ := json.Marshal(struct {
+		Revision string `json:"revision"`
+	}{input.Revision})
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
 	res, err := s.guestRequest(ctx, b, "PUT", "/v1/workload", bytes.NewReader(body))

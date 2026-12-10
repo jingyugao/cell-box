@@ -99,3 +99,33 @@ func TestInstallRejectsWrongDigestAndArchiveTraversal(t *testing.T) {
 		})
 	}
 }
+
+func TestInstalledV2MayOmitLaunch(t *testing.T) {
+	dir := t.TempDir()
+	manifest := filepath.Join(dir, "agent.yaml")
+	for _, tc := range []struct {
+		body  string
+		valid bool
+	}{
+		{`{"apiVersion":"agents.cellbox.io/v1alpha2","kind":"AgentConfiguration","metadata":{"name":"test"},"spec":{}}`, true},
+		{`{"apiVersion":"agents.cellbox.io/v1alpha1","kind":"AgentConfiguration","metadata":{"name":"test"},"spec":{"agents":{"codex":{}}}}`, false},
+		{`{}`, false},
+	} {
+		if err := os.WriteFile(manifest, []byte(tc.body), 0644); err != nil {
+			t.Fatal(err)
+		}
+		ok, err := installed(dir)
+		if ok != tc.valid || (err == nil) != tc.valid {
+			t.Errorf("installed: %v, %v", ok, err)
+		}
+	}
+	if err := os.WriteFile(manifest, []byte(`{"apiVersion":"agents.cellbox.io/v1alpha2","kind":"AgentConfiguration","metadata":{"name":"test"},"spec":{}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "launch"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := installed(dir); !ok || err != nil {
+		t.Fatalf("unused legacy launch rejected: %v", err)
+	}
+}

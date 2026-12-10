@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,12 +18,17 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/jingyugao/cell-box/api/agentconfig"
+	api "github.com/jingyugao/cell-box/api/v1alpha1"
+	"github.com/jingyugao/cell-box/internal/agents"
 	"github.com/jingyugao/cell-box/internal/archivelimits"
 	"github.com/jingyugao/cell-box/internal/guestapi"
 	"golang.org/x/sys/unix"
@@ -776,7 +782,7 @@ func TestIndependentPlatformSelection(t *testing.T) {
 		if err != nil || directory != platform || revision != version {
 			t.Fatalf("tool selection %q %q: %v", directory, revision, err)
 		}
-		cfg, revision, err := s.selectedWorkload()
+		cfg, revision, _, err := s.selectedWorkload()
 		if err != nil || revision != h || cfg.Env[guestapi.BoxIDEnv] != s.boxID {
 			t.Fatalf("workload selection %q: %v", revision, err)
 		}
@@ -805,15 +811,58 @@ func TestPinnedHarnessIgnoresMutableWorkloadSelection(t *testing.T) {
 		Command: []string{guestapi.Binary, "mounted-workload"}, HarnessRevision: pinned,
 		Env: map[string]string{guestapi.WorkloadReleasesEnv: root, guestapi.ReleaseToolsEnv: "tool"},
 	}}
-	cfg, revision, err := s.selectedWorkload()
+	cfg, revision, _, err := s.selectedWorkload()
 	if err != nil || revision != pinned || len(cfg.Command) != 1 || cfg.Command[0] != entry {
 		t.Fatalf("pinned workload selected %q with command %v: %v", revision, cfg.Command, err)
 	}
 	if err := os.Remove(entry); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.selectedWorkload(); !os.IsNotExist(err) {
+	if _, _, _, err := s.selectedWorkload(); !os.IsNotExist(err) {
 		t.Fatalf("missing pinned workload must fail: %v", err)
+	}
+}
+
+func TestHotSwitchSelectorIgnoresLegacyAndRequiresControlPlane(t *testing.T) {
+	root := t.TempDir()
+	pinned, active := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	for _, revision := range []string{pinned, active} {
+		entry := filepath.Join(root, "versions", revision, "launch")
+		if err := os.MkdirAll(filepath.Dir(entry), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(entry, []byte("#!/bin/sh\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	legacy := filepath.Join(root, "boxes")
+	selector := filepath.Join(root, "cellbox", "boxes")
+	if err := os.MkdirAll(legacy, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacy, "box-one"), []byte(active), 0644); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{boxID: "box-one", cfg: guestapi.Config{Command: []string{guestapi.Binary, "mounted-workload"}, HarnessRevision: pinned, WorkloadHotSwitch: true, Env: map[string]string{guestapi.WorkloadReleasesEnv: root}}}
+	if _, _, _, err := s.selectedWorkloadAt(selector); err == nil {
+		t.Fatal("missing control-plane selector accepted")
+	}
+	if err := os.MkdirAll(selector, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(selector, "box-one"), []byte(pinned), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, revision, _, err := s.selectedWorkloadAt(selector)
+	if err != nil || revision != pinned {
+		t.Fatalf("legacy selector changed active %q: %v", revision, err)
+	}
+	if err := os.WriteFile(filepath.Join(selector, "box-one"), []byte(active), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, revision, _, err = s.selectedWorkloadAt(selector)
+	if err != nil || revision != active || s.cfg.HarnessRevision != pinned {
+		t.Fatalf("selector revision %q: %v", revision, err)
 	}
 }
 
@@ -974,6 +1023,10 @@ func TestGuestConfiguresReadOnlyMountedRelease(t *testing.T) {
 	revision := strings.Repeat("d", 64)
 	release := "/releases/versions/" + revision
 	badRelease := "/releases/versions/" + strings.Repeat("e", 64)
+	idleRelease := "/releases/versions/" + strings.Repeat("f", 64)
+	cmdRelease := "/releases/versions/" + strings.Repeat("a", 64)
+	idleManifest := `{"apiVersion":"agents.cellbox.io/v1alpha2","kind":"AgentConfiguration","metadata":{"name":"idle"},"spec":{}}`
+	cmdManifest := `{"apiVersion":"agents.cellbox.io/v1alpha2","kind":"AgentConfiguration","metadata":{"name":"cmd"},"spec":{"cmd":["bin/app","a b"],"agents":{"codex":{"port":1234},"claudeCode":{"port":5678}}}}`
 	if os.Getenv(child) == "" {
 		scratch := t.TempDir()
 		for selected, manifest := range map[string]string{release: mountedManifest, badRelease: duplicateKindManifest} {
@@ -989,6 +1042,19 @@ func TestGuestConfiguresReadOnlyMountedRelease(t *testing.T) {
 				if err := os.WriteFile(path, []byte(content), mode); err != nil {
 					t.Fatal(err)
 				}
+			}
+		}
+		for path, content := range map[string]string{idleRelease + "/agent.yaml": idleManifest, cmdRelease + "/agent.yaml": cmdManifest, cmdRelease + "/bin/app": "#!/bin/sh\n"} {
+			path = filepath.Join(scratch, path)
+			if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+				t.Fatal(err)
+			}
+			mode := os.FileMode(0644)
+			if strings.HasSuffix(path, "/bin/app") {
+				mode = 0755
+			}
+			if err := os.WriteFile(path, []byte(content), mode); err != nil {
+				t.Fatal(err)
 			}
 		}
 		cmd := exec.Command(os.Args[0], "-test.run=^TestGuestConfiguresReadOnlyMountedRelease$")
@@ -1035,6 +1101,45 @@ func TestGuestConfiguresReadOnlyMountedRelease(t *testing.T) {
 	if err != nil || !strings.Contains(string(data), "'"+release+"/bin/node' '"+release+"/hooks/link.mjs'") {
 		t.Fatalf("Guest native config: %s, %v", data, err)
 	}
+	for _, tc := range []struct {
+		release string
+		idle    bool
+	}{{idleRelease, true}, {cmdRelease, false}} {
+		config := guestapi.Config{Env: map[string]string{guestapi.WorkloadReleasesEnv: "/releases"}, HarnessRevision: filepath.Base(tc.release)}
+		s := &Server{cfg: config, boxID: "box-1"}
+		s.workloadRunning = func() (bool, error) { return true, nil }
+		calls := 0
+		s.launch = func(c guestapi.Config) (*os.Process, error) {
+			calls++
+			if err := setupWorkload("", c); err != nil {
+				return nil, err
+			}
+			if !reflect.DeepEqual(c.Command, []string{cmdRelease + "/bin/app", "a b"}) {
+				return nil, fmt.Errorf("bad argv: %q", c.Command)
+			}
+			return os.FindProcess(os.Getpid())
+		}
+		if !tc.idle {
+			bad := config
+			bad.Command = []string{cmdRelease + "/bin/app", "tampered"}
+			if err := setupWorkload("", bad); err == nil {
+				t.Fatal("accepted altered manifest argv")
+			}
+		}
+		if err := s.Activate(); err != nil {
+			t.Fatalf("activate %s: %v", tc.release, err)
+		}
+		if err := s.Activate(); err != nil {
+			t.Fatalf("repeat activate: %v", err)
+		}
+		wantCalls := 1
+		if tc.idle {
+			wantCalls = 0
+		}
+		if !s.active || s.revision != filepath.Base(tc.release) || (s.proc == nil) != tc.idle || calls != wantCalls {
+			t.Fatalf("wrong state: %#v calls=%d", s, calls)
+		}
+	}
 	bad := cfg
 	bad.Command = []string{badRelease + "/launch"}
 	var mount unix.Statfs_t
@@ -1045,5 +1150,847 @@ func TestGuestConfiguresReadOnlyMountedRelease(t *testing.T) {
 	var parseErr *yaml.TypeError
 	if proc != nil || !errors.As(err, &parseErr) {
 		t.Fatalf("malformed verified release reached launch: process=%v, error=%v", proc, err)
+	}
+}
+
+func TestV2WorkloadExitIsObservable(t *testing.T) {
+	cmd := exec.Command("/bin/true")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{active: true, monitorWorkload: true, proc: cmd.Process}
+	if err := s.Activate(); err == nil {
+		t.Fatal("exited workload reported active")
+	}
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, httptest.NewRequest("GET", "/healthz", nil))
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "workload failed") {
+		t.Fatalf("health: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// This exercises real mount and credential transitions. Run as root on a
+// Linux host with mount namespaces; ordinary unprivileged test runs skip it.
+func TestReadOnlyReleaseActivateSwitchAndWorkerHandoff(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root for a private read-only mount and non-root Agent credentials")
+	}
+	const child = "CELLBOX_TEST_REAL_RELEASE_CHILD"
+	const root = "/var/lib/cellbox/shared/releases"
+	good, bad, idle := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)
+	badDir, badACL := strings.Repeat("d", 64), strings.Repeat("e", 64)
+	if os.Getenv(child) == "" {
+		scratch := t.TempDir()
+		if err := os.Chmod(scratch, 0755); err != nil {
+			t.Fatal(err)
+		}
+		for _, dir := range []string{"bin", "workspace", "manager", "manager-hot", "etc", "proc", "dev", "selector-source/boxes", strings.TrimPrefix(api.WorkloadSelectorMountPath, "/"), strings.TrimPrefix(root, "/") + "/boxes"} {
+			if err := os.MkdirAll(filepath.Join(scratch, dir), 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Chmod(filepath.Join(scratch, "workspace"), 0777); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Mknod(filepath.Join(scratch, "dev/null"), unix.S_IFCHR|0666, int(unix.Mkdev(1, 3))); err != nil {
+			t.Fatal(err)
+		}
+		build := func(out string, args ...string) {
+			t.Helper()
+			cmd := exec.Command("go", append([]string{"build", "-o", out}, args...)...)
+			cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("build fixture: %v\n%s", err, output)
+			}
+		}
+		build(filepath.Join(scratch, "bin/guest"), "github.com/jingyugao/cell-box/cmd/cellbox-container-agent")
+		source := filepath.Join(scratch, "app.go")
+		program := `package main
+import ("fmt"; "os"; "time")
+func main() {
+	if len(os.Args) == 1 {
+		if err := os.WriteFile("/workspace/setup", []byte(fmt.Sprint(os.Getuid())), 0644); err != nil { panic(err) }
+		return
+	}
+	if err := os.WriteFile("/workspace/started", []byte(fmt.Sprintf("%d:%d:%s:%s", os.Getuid(), os.Getgid(), os.Args[1], os.Getenv("CELLBOX_BOX_ID"))), 0644); err != nil { panic(err) }
+	if path := os.Getenv("CELLBOX_WORKLOAD_READY_FILE"); path != "" {
+		if err := os.WriteFile("/workspace/ready-env", []byte(path), 0644); err != nil { panic(err) }
+		if err := os.WriteFile(path, nil, 0600); err != nil { panic(err) }
+	}
+	time.Sleep(time.Minute)
+}`
+		if err := os.WriteFile(source, []byte(program), 0644); err != nil {
+			t.Fatal(err)
+		}
+		aclSupported := true
+		for _, rev := range []string{good, bad, idle, badDir, badACL} {
+			release := filepath.Join(scratch, root, "versions", rev)
+			if err := os.MkdirAll(filepath.Join(release, "bin"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			cmd := `"cmd":["bin/app","a b"]`
+			if rev == idle {
+				cmd = `"cmd":[]`
+			}
+			manifest := `{"apiVersion":"agents.cellbox.io/v1alpha2","kind":"AgentConfiguration","metadata":{"name":"runtime"},"spec":{` + cmd + `}}`
+			if err := os.WriteFile(filepath.Join(release, "agent.yaml"), []byte(manifest), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if rev != idle {
+				build(filepath.Join(release, "bin/app"), source)
+				if rev == bad {
+					if err := os.Chmod(filepath.Join(release, "bin/app"), 0744); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if rev == badDir {
+					if err := os.Chmod(filepath.Join(release, "bin"), 0700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if rev == badACL {
+					acl := make([]byte, 4+5*8)
+					binary.LittleEndian.PutUint32(acl, 2)
+					for i, e := range []struct {
+						tag, perm uint16
+						id        uint32
+					}{{1, 7, ^uint32(0)}, {2, 4, 11000}, {4, 5, ^uint32(0)}, {16, 5, ^uint32(0)}, {32, 5, ^uint32(0)}} {
+						p := acl[4+i*8:]
+						binary.LittleEndian.PutUint16(p, e.tag)
+						binary.LittleEndian.PutUint16(p[2:], e.perm)
+						binary.LittleEndian.PutUint32(p[4:], e.id)
+					}
+					if err := unix.Setxattr(filepath.Join(release, "bin"), "system.posix_acl_access", acl, 0); err != nil {
+						if err != unix.ENOTSUP && err != unix.EOPNOTSUPP {
+							t.Fatal(err)
+						}
+						aclSupported = false
+						t.Logf("directory ACL unsupported: %v", err)
+					}
+				}
+			}
+		}
+		goodDir := filepath.Join(scratch, root, "versions", good)
+		if err := os.Mkdir(filepath.Join(goodDir, "protected"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(filepath.Join(goodDir, "bin/app"), filepath.Join(goodDir, "protected/setup")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(scratch, "selector-source/boxes/box-1"), []byte(good), 0644); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(os.Args[0], "-test.run=^TestReadOnlyReleaseActivateSwitchAndWorkerHandoff$")
+		cmd.Dir = scratch
+		cmd.Env = append(os.Environ(), child+"=1")
+		if aclSupported {
+			cmd.Env = append(cmd.Env, "CELLBOX_TEST_DIRECTORY_ACL=1")
+			t.Log("directory access ACL fixture enabled")
+		}
+		cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWNS}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("private Guest: %v\n%s", err, out)
+		}
+		return
+	}
+	if err := unix.Mount("", "/", "", unix.MS_PRIVATE|unix.MS_REC, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Chroot("."); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir("/"); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mount("proc", "/proc", "proc", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	versions := root + "/versions"
+	if err := unix.Mount(versions, versions, "", unix.MS_BIND, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mount("", versions, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mount("/selector-source", api.WorkloadSelectorMountPath, "", unix.MS_BIND, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mount("", api.WorkloadSelectorMountPath, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(api.WorkloadSelectorMountPath, "boxes/box-1"), []byte(bad), 0644); !errors.Is(err, syscall.EROFS) {
+		t.Fatalf("selector mount must be read-only: %v", err)
+	}
+	if err := os.WriteFile(root+"/boxes/box-1", []byte(bad), 0644); err != nil {
+		t.Fatal(err)
+	}
+	selectorGuest := &Server{boxID: "box-1", cfg: guestapi.Config{Command: []string{guestapi.Binary, "mounted-workload"}, HarnessRevision: good, WorkloadHotSwitch: true, Env: map[string]string{guestapi.WorkloadReleasesEnv: root}}}
+	if _, selected, _, err := selectorGuest.selectedWorkload(); err != nil || selected != good {
+		t.Fatalf("actual Guest selector path: %q, %v", selected, err)
+	}
+	// Resolving a different candidate must not require publishing it first.
+	if _, candidate, v2, err := selectorGuest.workloadRevision(bad); err != nil || candidate != bad || !v2 {
+		t.Fatalf("explicit candidate resolution: %q, v2=%v, %v", candidate, v2, err)
+	}
+	if _, selected, _, err := selectorGuest.selectedWorkload(); err != nil || selected != good {
+		t.Fatalf("candidate resolution changed active selector: %q, %v", selected, err)
+	}
+	if _, _, _, err := selectorGuest.workloadRevision("../invalid"); err == nil {
+		t.Fatal("invalid explicit candidate accepted")
+	}
+	if _, _, err := selectorGuest.prepareWorkloadRevision(bad); err == nil {
+		t.Fatal("explicit candidate preflight accepted unsafe executable")
+	}
+	if _, v2, err := selectorGuest.prepareWorkloadRevision(idle); err != nil || !v2 {
+		t.Fatalf("explicit idle candidate preflight: v2=%v, %v", v2, err)
+	}
+	invalidDirs := []string{badDir}
+	if os.Getenv("CELLBOX_TEST_DIRECTORY_ACL") == "1" {
+		invalidDirs = append(invalidDirs, badACL)
+	}
+	manifest, err := agentconfig.Parse([]byte(`{"apiVersion":"agents.cellbox.io/v1alpha2","kind":"AgentConfiguration","metadata":{"name":"runtime"},"spec":{"cmd":["bin/app","a b"]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rev := range invalidDirs {
+		if err := agents.ValidateRelease(manifest, versions+"/"+rev); err == nil || !strings.Contains(err.Error(), "bin must be executable by all permission classes without an extended ACL") {
+			t.Fatalf("unsafe directory preflight for %s: %v", rev, err)
+		}
+		// Confirm the kernel denies the actual Agent identity, independently of preflight.
+		cmd := exec.Command(versions + "/" + rev + "/bin/app")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 11000, Gid: 11000, NoSetGroups: true}}
+		if err := cmd.Start(); !errors.Is(err, syscall.EACCES) {
+			if err == nil {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+			}
+			t.Fatalf("Agent execution for %s: expected EACCES, got %v", rev, err)
+		}
+	}
+	selectRelease := func(rev string) {
+		t.Helper()
+		if err := os.WriteFile(root+"/boxes/box-1", []byte(rev), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	selectRelease(good)
+	cfg := guestapi.DefaultConfig()
+	cfg.Command = []string{guestapi.Binary, "mounted-workload"}
+	cfg.Env = map[string]string{guestapi.WorkloadReleasesEnv: root, guestapi.BoxIDEnv: "box-1"}
+	startManager := func(m *guestManager, control http.HandlerFunc) {
+		t.Helper()
+		l, err := net.Listen("unix", filepath.Join(m.directory, "control"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctl := &http.Server{Handler: control}
+		go ctl.Serve(l)
+		t.Cleanup(func() {
+			request(http.HandlerFunc(m.launch), "DELETE", "/process", nil)
+			m.mu.Lock()
+			g := m.current
+			m.current = nil
+			m.mu.Unlock()
+			if g != nil {
+				g.retire()
+			}
+			_ = ctl.Close()
+		})
+		if err := m.install(m.self, "first"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := &guestManager{cfg: cfg, self: "/bin/guest", directory: "/manager", staged: true}
+	startManager(m, m.launch)
+	forward := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { m.forward(w, r, false) })
+	check := func(method, path string, body io.Reader, want int) {
+		t.Helper()
+		got := request(forward, method, path, body)
+		if got.Code != want {
+			t.Fatalf("%s %s: got %d, want %d: %s", method, path, got.Code, want, got.Body)
+		}
+	}
+	update := func(rev string, want int) {
+		t.Helper()
+		selectRelease(rev)
+		check("PUT", "/v1/workload", strings.NewReader(`{"revision":"`+rev+`"}`), want)
+	}
+	check("POST", "/v1/activate", nil, 204)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		b, err := os.ReadFile("/workspace/started")
+		if err == nil {
+			if string(b) != "11000:11000:a b:box-1" {
+				t.Fatalf("unexpected workload identity/argv: %q", b)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("workload did not start: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	check("GET", "/healthz", nil, 200)
+	// A candidate with invalid permissions must not stop the active command.
+	m.processMu.Lock()
+	runningPID := m.process.Pid
+	m.processMu.Unlock()
+	if _, _, err := selectorGuest.prepareWorkloadRevision(bad); err == nil {
+		t.Fatal("invalid unpublished candidate passed preflight")
+	}
+	if _, _, err := selectorGuest.prepareWorkloadRevision(idle); err != nil {
+		t.Fatalf("valid unpublished candidate failed preflight: %v", err)
+	}
+	m.processMu.Lock()
+	preparedPID := m.workloadPIDLocked()
+	m.processMu.Unlock()
+	if preparedPID != runningPID {
+		t.Fatalf("candidate preflight changed active PID: got %d, want %d", preparedPID, runningPID)
+	}
+	if _, selected, _, err := selectorGuest.selectedWorkload(); err != nil || selected != good {
+		t.Fatalf("candidate preflight changed active selector: %q, %v", selected, err)
+	}
+	for _, rev := range append([]string{bad}, invalidDirs...) {
+		update(rev, 422)
+		m.processMu.Lock()
+		currentPID := m.workloadPIDLocked()
+		m.processMu.Unlock()
+		if currentPID != runningPID {
+			t.Fatalf("invalid candidate %s changed active PID: got %d, want %d", rev, currentPID, runningPID)
+		}
+		check("GET", "/healthz", nil, 200)
+	}
+	m.processMu.Lock()
+	pid, done := m.process.Pid, m.processDone
+	m.processMu.Unlock()
+	if err := unix.Kill(pid, unix.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("crashed workload was not reaped")
+	}
+	check("GET", "/healthz", nil, 503)
+	if err := os.Remove("/workspace/started"); err != nil {
+		t.Fatal(err)
+	}
+	for _, rev := range invalidDirs {
+		selectRelease(rev)
+		got := request(forward, "PUT", "/v1/workload", strings.NewReader(`{"revision":"`+rev+`"}`))
+		if got.Code != 422 {
+			t.Fatalf("unsafe directory release %s: %d %s", rev, got.Code, got.Body)
+		}
+		m.processMu.Lock()
+		pid := m.workloadPIDLocked()
+		m.processMu.Unlock()
+		if pid != 0 {
+			t.Fatalf("unsafe directory release %s started PID %d", rev, pid)
+		}
+		if _, err := os.Stat("/workspace/started"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unsafe directory release %s wrote startup marker: %v", rev, err)
+		}
+		check("GET", "/healthz", nil, 503)
+	}
+	update(bad, 422)
+	check("GET", "/healthz", nil, 503)
+	check("POST", "/v1/activate", nil, 409)
+	if err := m.install(m.self, "handoff-after-failure"); err != nil {
+		t.Fatal(err)
+	}
+	check("GET", "/healthz", nil, 503)
+	check("POST", "/v1/activate", nil, 409)
+	update(good, 204)
+	check("GET", "/healthz", nil, 200)
+	if err := os.MkdirAll("/etc/codex", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("/etc/codex/hooks.json", []byte("invalid"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	update(idle, 500)
+	check("GET", "/healthz", nil, 503)
+	check("POST", "/v1/activate", nil, 409)
+	if err := m.install(m.self, "handoff-after-idle-failure"); err != nil {
+		t.Fatal(err)
+	}
+	check("GET", "/healthz", nil, 503)
+	if err := os.WriteFile("/etc/codex/hooks.json", []byte("{}"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	update(idle, 204)
+	check("GET", "/healthz", nil, 200)
+	check("POST", "/v1/activate", nil, 204)
+
+	hotCfg := cfg
+	hotCfg.WorkloadHotSwitch, hotCfg.HarnessRevision = true, good
+	hotCfg.Env = map[string]string{
+		guestapi.WorkloadReleasesEnv: root, guestapi.PlatformReleasesEnv: platformReleases, guestapi.WorkloadSetupEnv: "true",
+	}
+	if err := os.Remove("/workspace/started"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	hot := &guestManager{cfg: hotCfg, self: "/bin/guest", directory: "/manager-hot"}
+	var failStop atomic.Bool
+	startManager(hot, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete && r.URL.Path == "/process" && failStop.Load() {
+			http.Error(w, "injected stop error", 500)
+			return
+		}
+		hot.launch(w, r)
+	})
+	hotRequest := func(method, path string, body io.Reader) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, body)
+		r.Header.Set(guestapi.InstanceIDHeader, "guest-for-box-1")
+		if path == "/v1/identity" {
+			r.Header.Set(guestapi.BoxIDHeader, "box-1")
+		}
+		w := httptest.NewRecorder()
+		hot.forward(w, r, false)
+		return w
+	}
+	bind := func(t *testing.T) {
+		t.Helper()
+		w := hotRequest("POST", "/v1/identity", strings.NewReader(`{"instanceId":"guest-for-box-1"}`))
+		if w.Code != http.StatusOK {
+			t.Fatalf("bind Guest: %d %s", w.Code, w.Body)
+		}
+	}
+	hotPID := func() int {
+		hot.processMu.Lock()
+		defer hot.processMu.Unlock()
+		return hot.workloadPIDLocked()
+	}
+	if hotPID() != 0 {
+		t.Fatal("initial pin started before identity binding")
+	}
+	if !t.Run("managed initial pin uses bound Box ID and retains activation contract", func(t *testing.T) {
+		bind(t)
+		for deadline := time.Now().Add(3 * time.Second); ; {
+			started, err := os.ReadFile("/workspace/started")
+			if err == nil {
+				if string(started) != "11000:11000:a b:box-1" {
+					t.Fatalf("initial workload identity/argv: %q", started)
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("pinned workload did not start:", err)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		setup, err := os.ReadFile("/workspace/setup")
+		ready, _ := os.ReadFile("/workspace/ready-env")
+		if err != nil || string(setup) != "0" || len(ready) != 0 {
+			t.Fatalf("expected protected setup as root and no ready path, got setup=%q (%v), ready=%q", setup, err, ready)
+		}
+		initialPID := hotPID()
+		bind(t)
+		if initialPID == 0 || hotPID() != initialPID || hot.cfg.Env[guestapi.BoxIDEnv] != "" {
+			t.Fatal("repeated binding replaced the workload or changed the Supervisor configuration")
+		}
+	}) {
+		return
+	}
+	workloadRequest := func(method, path string, input any) guestapi.WorkloadResult {
+		t.Helper()
+		data, err := json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := hotRequest(method, path, bytes.NewReader(data))
+		if w.Code != http.StatusOK {
+			t.Fatalf("switch: %d %s", w.Code, w.Body)
+		}
+		var result guestapi.WorkloadResult
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	initialPID := hotPID()
+	for _, file := range []string{"/workspace/setup", "/workspace/started"} {
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	op := guestapi.WorkloadSwitch{RequestID: "repin", Generation: 1, Revision: good, ActiveRevision: good}
+	if candidate := workloadRequest("PUT", guestapi.WorkloadSwitchPath, op); candidate.State != "ready" {
+		t.Fatalf("hot candidate: %+v", candidate)
+	}
+	selection := guestapi.WorkloadSelection{Revision: good, Generation: op.Generation}
+	if err := os.WriteFile("/selector-source/boxes/box-1", []byte(selection.String()), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if committed := workloadRequest("POST", guestapi.WorkloadSwitchPath+"/reconcile", guestapi.WorkloadReconcile{WorkloadSwitch: op, Commit: true}); !committed.Committed || committed.State != "ready" {
+		t.Fatalf("hot commit: %+v", committed)
+	}
+	started, err := os.ReadFile("/workspace/started")
+	if err != nil || string(started) != "11000:11000:a b:box-1" || hotPID() == 0 || hotPID() == initialPID {
+		t.Fatalf("hot workload identity/argv=%q (%v), PID=%d, initial=%d", started, err, hotPID(), initialPID)
+	}
+	ready, err := os.ReadFile("/workspace/ready-env")
+	if err != nil || !validWorkloadReadyFile(string(ready)) {
+		t.Fatalf("hot workload ready path: %q (%v)", ready, err)
+	}
+	if _, err := os.Stat("/workspace/setup"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("hot workload reran protected setup: %v", err)
+	}
+	activePID := hotPID()
+	attempt := func(rev string, generation int64) guestapi.WorkloadResult {
+		t.Helper()
+		return workloadRequest("PUT", guestapi.WorkloadSwitchPath, guestapi.WorkloadSwitch{
+			RequestID: "stop-failure", Generation: generation, Revision: rev, ActiveRevision: good,
+		})
+	}
+	failStop.Store(true)
+	if rejected := attempt(bad, 2); rejected.State != "failed" || rejected.RollbackError != "" ||
+		!strings.Contains(rejected.Error, "preflight candidate") || hotPID() != activePID {
+		t.Fatalf("invalid explicit candidate: %+v", rejected)
+	}
+	before, err := os.ReadFile("/etc/codex/hooks.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := attempt(idle, 3)
+	after, err := os.ReadFile("/etc/codex/hooks.json")
+	if failed.State != "failed" || !strings.Contains(failed.Error, "injected stop error") ||
+		failed.RollbackError == "" || failed.Restored || err != nil || !bytes.Equal(before, after) ||
+		hotPID() != activePID || unix.Kill(activePID, 0) != nil {
+		t.Fatalf("failure stopping old Supervisor: %+v, PID=%d, settings=%s, err=%v", failed, hotPID(), after, err)
+	}
+}
+
+// Exercise a real supervisor control socket and actual worker generations. The
+// handoff state is seeded to isolate process ownership from mount setup.
+func TestManagedWorkloadHandoffAfterExit(t *testing.T) {
+	dir, err := os.MkdirTemp("", "cb-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	bin := filepath.Join(dir, "agent")
+	build := exec.Command("go", "build", "-o", bin, "github.com/jingyugao/cell-box/cmd/cellbox-container-agent")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build agent: %v\n%s", err, out)
+	}
+	cfg := testConfig(t)
+	cfg.Command = []string{"/bin/sleep", "30"}
+	m := &guestManager{cfg: cfg, self: bin, directory: dir, staged: true}
+	l, err := net.Listen("unix", filepath.Join(dir, "control"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctl := &http.Server{Handler: http.HandlerFunc(m.launch)}
+	go ctl.Serve(l)
+	defer ctl.Close()
+	state, _ := json.Marshal(workerState{ABI: workerABI, Active: true, MonitorWorkload: true, Revision: "test"})
+	if err := os.WriteFile(filepath.Join(dir, "state"), state, 0600); err != nil {
+		t.Fatal(err)
+	}
+	argv, _ := json.Marshal(cfg.Command)
+	response := request(http.HandlerFunc(m.launch), "POST", "/process", bytes.NewReader(argv))
+	if response.Code != 200 {
+		t.Fatalf("launch: %d %s", response.Code, response.Body)
+	}
+	m.processMu.Lock()
+	pid, done := m.process.Pid, m.processDone
+	m.processMu.Unlock()
+	defer unix.Kill(-pid, unix.SIGKILL)
+	defer func() {
+		m.mu.Lock()
+		g := m.current
+		m.current = nil
+		m.mu.Unlock()
+		if g != nil {
+			g.retire()
+		}
+	}()
+	if err := m.install(bin, "first"); err != nil {
+		t.Fatal(err)
+	}
+	if got := request(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { m.forward(w, r, false) }), "GET", "/healthz", nil); got.Code != 200 {
+		t.Fatalf("running health: %d %s", got.Code, got.Body)
+	}
+	if err := m.install(bin, "handoff"); err != nil {
+		t.Fatal(err)
+	}
+	m.processMu.Lock()
+	handedPID := m.workloadPIDLocked()
+	m.processMu.Unlock()
+	if handedPID != pid {
+		t.Fatalf("handoff replaced process: %d != %d", handedPID, pid)
+	}
+	if err := unix.Kill(pid, unix.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("supervisor did not wait for workload")
+	}
+	m.mu.Lock()
+	dead := m.current
+	m.mu.Unlock()
+	if err := dead.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	<-dead.done
+	if err := m.install(bin, "recovered"); err != nil {
+		t.Fatalf("recover worker after workload exit: %v", err)
+	}
+	forward := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { m.forward(w, r, false) })
+	if got := request(forward, "GET", "/healthz", nil); got.Code != 503 {
+		t.Fatalf("exited health: %d %s", got.Code, got.Body)
+	}
+	if got := request(forward, "POST", "/v1/activate", nil); got.Code != 409 {
+		t.Fatalf("exited activation: %d %s", got.Code, got.Body)
+	}
+	// Even a handed-off PID belonging to a live unrelated process must not
+	// override the supervisor's recorded exit result.
+	socket := filepath.Join(dir, "forged")
+	input, _ := json.Marshal(workerStart{Config: cfg, Staged: true, Directory: dir, Socket: socket, WorkloadPID: os.Getpid()})
+	candidate := exec.Command(bin, "__worker")
+	candidate.Stdin = bytes.NewReader(input)
+	if err := candidate.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = candidate.Process.Kill(); _ = candidate.Wait() }()
+	client := &http.Client{Transport: unixTransport(socket), Timeout: time.Second}
+	defer client.CloseIdleConnections()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		res, err := client.Get("http://worker/healthz")
+		if err == nil {
+			res.Body.Close()
+			if res.StatusCode != 503 {
+				t.Fatalf("unrelated live PID reported healthy: %d", res.StatusCode)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("worker did not start: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	m.processMu.Lock()
+	running := m.workloadPIDLocked()
+	m.processMu.Unlock()
+	if running != 0 {
+		t.Fatalf("exited process reported running: %d", running)
+	}
+}
+
+func TestStopActiveSupervisorWaitsForItsChild(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "child")
+	cmd := exec.Command("/bin/sh", "-c", `trap 'kill -TERM "$child" 2>/dev/null; wait "$child"; exit 0' TERM; sleep 60 & child=$!; echo "$child" > "$1"; wait "$child"`, "supervisor", pidFile)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := trackWorkload(cmd)
+	defer func() { _ = stopWorkload(cmd.Process) }()
+	var childPID int
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(pidFile); err == nil {
+			childPID, _ = strconv.Atoi(strings.TrimSpace(string(data)))
+			if childPID > 0 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if childPID == 0 {
+		t.Fatal("supervisor did not start its child")
+	}
+	manager := &guestManager{process: cmd.Process, processDone: done}
+	res := request(http.HandlerFunc(manager.launch), "DELETE", "/process", nil)
+	if res.Code != http.StatusNoContent {
+		t.Fatalf("stop: %d %s", res.Code, res.Body)
+	}
+	if err := unix.Kill(childPID, 0); !errors.Is(err, unix.ESRCH) {
+		t.Fatalf("supervisor did not wait for child: %v", err)
+	}
+}
+
+func TestStopActiveSupervisorEscalatesToKill(t *testing.T) {
+	ready := filepath.Join(t.TempDir(), "ready")
+	cmd := exec.Command("/bin/sh", "-c", `trap '' TERM; echo ready > "$1"; exec /bin/sleep 60`, "supervisor", ready)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := trackWorkload(cmd)
+	defer func() { _ = stopWorkload(cmd.Process) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("supervisor did not start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	manager := &guestManager{process: cmd.Process, processDone: done}
+	started := time.Now()
+	res := request(http.HandlerFunc(manager.launch), "DELETE", "/process", nil)
+	if res.Code != http.StatusNoContent || time.Since(started) < 3*time.Second {
+		t.Fatalf("stop did not wait before KILL: %d %s, elapsed %s", res.Code, res.Body, time.Since(started))
+	}
+	select {
+	case <-done:
+	default:
+		t.Fatal("direct command was not waited for")
+	}
+	if manager.process != nil || cmd.ProcessState == nil || cmd.ProcessState.Success() {
+		t.Fatal("stopped command state was not recorded")
+	}
+}
+
+func TestExitedSupervisorCleanupDoesNotSignalOldGroup(t *testing.T) {
+	old := exec.Command("/bin/true")
+	old.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := old.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := trackWorkload(old)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("command was not waited for")
+	}
+	other := exec.Command("/bin/sleep", "60")
+	other.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := other.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Process.Kill(); _ = other.Wait() }()
+	// Simulate a stale numeric PID now belonging to an unrelated process group.
+	manager := &guestManager{process: &os.Process{Pid: other.Process.Pid}, processDone: done}
+	res := request(http.HandlerFunc(manager.launch), "DELETE", "/process", nil)
+	if res.Code != http.StatusNoContent || manager.process != nil {
+		t.Fatalf("cleanup: %d %s", res.Code, res.Body)
+	}
+	if err := other.Process.Signal(syscall.Signal(0)); err != nil {
+		t.Fatalf("unrelated process was signaled: %v", err)
+	}
+}
+
+func TestWorkerRejectsOldSupervisorBeforeHandshake(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "agent")
+	build := exec.Command("go", "build", "-o", bin, "github.com/jingyugao/cell-box/cmd/cellbox-container-agent")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build agent: %v\n%s", err, out)
+	}
+	for _, capability := range []string{"", "cellbox-process-control-v2", "cellbox-process-control-v3"} {
+		t.Run(fmt.Sprintf("capability=%q", capability), func(t *testing.T) {
+			dir, err := os.MkdirTemp("", "cb-ctl-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(dir)
+			listener, err := net.Listen("unix", filepath.Join(dir, "control"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if capability == "" {
+					http.NotFound(w, r)
+					return
+				}
+				writeJSON(w, http.StatusOK, capability)
+			})}
+			go server.Serve(listener)
+			defer server.Close()
+			socket := filepath.Join(dir, "worker")
+			input, _ := json.Marshal(workerStart{Config: testConfig(t), Directory: dir, Socket: socket})
+			cmd := exec.Command(bin, "__worker")
+			cmd.Stdin = bytes.NewReader(input)
+			out, err := cmd.CombinedOutput()
+			if err == nil || !strings.Contains(string(out), "incompatible supervisor process control") {
+				t.Fatalf("worker accepted old supervisor: %v %s", err, out)
+			}
+			if _, err := os.Stat(socket); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("worker opened handshake socket: %v", err)
+			}
+		})
+	}
+}
+
+func TestOldWorkerHelper(t *testing.T) {
+	capability := os.Getenv("CELLBOX_TEST_OLD_WORKER")
+	if capability == "" {
+		return
+	}
+	var start workerStart
+	if err := json.NewDecoder(os.Stdin).Decode(&start); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("unix", start.Socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = http.Serve(l, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Cellbox-Worker-ABI", workerABI)
+		if capability != "none" {
+			w.Header().Set("X-Cellbox-Process-Control", capability)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+}
+
+func TestSupervisorRejectsOldWorkerWithoutProcessControlCapability(t *testing.T) {
+	for _, capability := range []string{"none", "cellbox-process-control-v3"} {
+		t.Run(capability, func(t *testing.T) {
+			t.Setenv("CELLBOX_TEST_OLD_WORKER", capability)
+			dir := t.TempDir()
+			helper := filepath.Join(dir, "old-worker")
+			contents := fmt.Sprintf("#!/bin/sh\nexec %q -test.run=^TestOldWorkerHelper$\n", os.Args[0])
+			if err := os.WriteFile(helper, []byte(contents), 0700); err != nil {
+				t.Fatal(err)
+			}
+			m := &guestManager{self: helper, directory: dir}
+			if err := m.install(helper, "old"); err == nil {
+				m.current.retire()
+				t.Fatal("supervisor accepted old worker")
+			}
+			if m.current != nil {
+				t.Fatal("incompatible worker became current")
+			}
+		})
+	}
+}
+
+func TestSupervisorAcceptsManifestSizedExpandedArgv(t *testing.T) {
+	m := agentconfig.Manifest{APIVersion: agentconfig.Version2, Kind: "AgentConfiguration", Metadata: agentconfig.Metadata{Name: "test"}}
+	m.Spec.Cmd = []string{"app"}
+	for i := 0; i < 21; i++ {
+		m.Spec.Cmd = append(m.Spec.Cmd, strings.Repeat("&", 8192))
+	}
+	m.Spec.Cmd = append(m.Spec.Cmd, "")
+	encoded, _ := json.Marshal(m.Spec.Cmd)
+	m.Spec.Cmd[len(m.Spec.Cmd)-1] = strings.Repeat("&", (agentconfig.MaxCmdJSONBytes-len(encoded))/6)
+	if err := m.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	m.Spec.Cmd[0] = "/" + strings.Repeat("&", 100) + "/app"
+	body, _ := json.Marshal(m.Spec.Cmd)
+	if len(body) <= agentconfig.MaxCmdJSONBytes {
+		t.Fatalf("fixture did not expand past manifest limit: %d", len(body))
+	}
+	manager := &guestManager{self: "/nonexistent"}
+	res := request(http.HandlerFunc(manager.launch), "POST", "/process", bytes.NewReader(body))
+	if res.Code != 500 || !strings.Contains(res.Body.String(), "start workload") {
+		t.Fatalf("valid expanded request rejected: %d %s", res.Code, res.Body)
+	}
+	oversized := bytes.NewBufferString("[\"")
+	oversized.Write(bytes.Repeat([]byte("x"), processJSONLimit))
+	oversized.WriteString("\"]")
+	res = request(http.HandlerFunc(manager.launch), "POST", "/process", oversized)
+	if res.Code != 400 {
+		t.Fatalf("oversized request accepted: %d", res.Code)
 	}
 }

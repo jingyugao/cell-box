@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/jingyugao/cell-box/api/agentconfig"
 	"github.com/jingyugao/cell-box/internal/guestapi"
 	"github.com/jingyugao/cell-box/internal/image"
 )
@@ -134,8 +135,28 @@ func installed(dir string) (bool, error) {
 		}
 		return false, err
 	}
-	if err := trustedEntry(filepath.Join(dir, "launch"), false); err != nil {
-		return false, fmt.Errorf("invalid Harness launch entry: %w", err)
+	if err := trustedEntry(filepath.Join(dir, "launch"), false); err == nil {
+		return true, nil
+	}
+	// Only an explicitly versioned v1alpha2 manifest can omit legacy launch.
+	path := filepath.Join(dir, "agent.yaml")
+	info, err := os.Lstat(path)
+	if err != nil {
+		return false, fmt.Errorf("missing Harness launch or manifest: %w", err)
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || info.Size() > 1<<20 {
+		return false, errors.New("unsafe Harness manifest")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+	m, err := agentconfig.Parse(data)
+	if err != nil {
+		return false, err
+	}
+	if m.APIVersion != agentconfig.Version2 {
+		return false, errors.New("legacy Harness requires launch")
 	}
 	return true, nil
 }

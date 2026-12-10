@@ -71,6 +71,12 @@ func SpecFingerprint(w *ResumablePod) string {
 			DebugReadWriteHostPath string
 		}{legacy.Node, legacy.Container, legacy.Ports, w.Spec.DebugReadWriteHostPath})
 	}
+	if w.Spec.WorkloadHotSwitch {
+		b, _ = json.Marshal(struct {
+			Legacy            json.RawMessage
+			WorkloadHotSwitch bool
+		}{b, true})
+	}
 	if w.Spec.HarnessHostPath != "" {
 		b, _ = json.Marshal(struct {
 			Legacy          json.RawMessage
