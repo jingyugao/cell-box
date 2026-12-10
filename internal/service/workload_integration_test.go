@@ -29,13 +29,24 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// A real Guest process, managed Worker and non-root Supervisor on read-only
-// Release and selector mounts. The provider fixture only routes the Box to it.
 func TestWorkloadRealGuestSwitch(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires root and mount/network namespaces")
 	}
 	const child = "CELLBOX_WORKLOAD_INTEGRATION_CHILD"
+	if scenario := os.Getenv(child); scenario != "" {
+		testWorkloadRealGuestSwitch(t, child, scenario)
+		return
+	}
+	for _, scenario := range []string{"switch and recover", "failed committed idle"} {
+		t.Run(scenario, func(t *testing.T) { testWorkloadRealGuestSwitch(t, child, scenario) })
+	}
+}
+
+// A real Guest process, managed Worker and non-root Supervisor on read-only
+// Release and selector mounts. The provider fixture only routes the Box to it.
+func testWorkloadRealGuestSwitch(t *testing.T, child, scenario string) {
+	t.Helper()
 	const root = api.SharedMountPath + "/harness"
 	digest := func(c string) string { return strings.Repeat(c, 64) }
 	legacy, gated, normal, timeout, exit, settings, idle := digest("a"), digest("b"), digest("c"), digest("d"), digest("e"), digest("f"), digest("1")
@@ -121,7 +132,7 @@ func main() {
 		write("home/agent/.codex/history.jsonl", "native history")
 		cmd := exec.Command(os.Args[0], "-test.run=^TestWorkloadRealGuestSwitch$", "-test.v")
 		cmd.Dir = scratch
-		cmd.Env = append(os.Environ(), child+"=1")
+		cmd.Env = append(os.Environ(), child+"="+scenario)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWNS | syscall.CLONE_NEWNET}
 		output, err := cmd.CombinedOutput()
 		if err != nil {
@@ -320,6 +331,67 @@ func main() {
 			t.Fatalf("selector %q, want %q", got, want)
 		}
 	}
+	interrupt := func(from, target, id, method string) {
+		t.Helper()
+		current := f.service
+		transport := current.http.Transport
+		current.http.Transport = workloadRoundTripper(func(req *http.Request) (*http.Response, error) {
+			if method == http.MethodPost && req.Method == method && req.URL.Path == guestapi.WorkloadSwitchPath+"/reconcile" {
+				current.cancel()
+				return nil, context.Canceled
+			}
+			res, err := transport.RoundTrip(req)
+			if err == nil && method == http.MethodPut && req.Method == method && req.URL.Path == guestapi.WorkloadSwitchPath {
+				// Lose the response before Cellbox records the Guest outcome.
+				current.cancel()
+				res.Body.Close()
+				return nil, context.Canceled
+			}
+			return res, err
+		})
+		w := httptest.NewRecorder()
+		current.Handler().ServeHTTP(w, request(t.Context(), from, target, id))
+		if current.ctx.Err() == nil {
+			t.Fatalf("fault injection missed: %d %s", w.Code, w.Body)
+		}
+	}
+	if scenario == "failed committed idle" {
+		const id = "idle-commit-recovery-failed"
+		interrupt(legacy, idle, id, http.MethodPost)
+		assertSelected(idle)
+		pending, err := loadWorkload(t.Context(), f.service.store.db, b)
+		if err != nil || !pending.CommitPending || pending.State != "switching" || pending.selection().Revision != idle {
+			t.Fatalf("missing durable idle commit: %+v, %v", pending, err)
+		}
+		if err := os.WriteFile("/etc/codex/hooks.json", []byte("invalid"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		stopGuest()
+		startGuest()
+		f.reopen(t)
+		failed := get(id)
+		if failed.State != "failed" || failed.ActiveRevision != idle || failed.Restored || failed.RollbackError == nil ||
+			failed.Error == nil || !strings.Contains(failed.Error.Message, "recover committed candidate") {
+			t.Fatalf("expected persisted idle recovery failure: %+v, error=%v rollback=%v", failed, failed.Error, failed.RollbackError)
+		}
+		if status := f.service.WorkloadHealth(t.Context(), b.Box.ID); !status.Idle || status.Switching || status.Generation != pending.Generation {
+			t.Fatalf("idle health observation after failed recovery: %+v", status)
+		}
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(guestapi.Port)), time.Second)
+		if err != nil {
+			t.Fatalf("Guest management port stopped listening: %v", err)
+		}
+		conn.Close()
+		health, err := f.service.guestRequest(t.Context(), b, http.MethodGet, "/healthz", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		health.Body.Close()
+		if health.StatusCode != http.StatusServiceUnavailable || health.Header.Get(guestapi.InstanceIDHeader) != b.GuestIdentity {
+			t.Fatalf("expected HTTP 503 from bound Guest despite listening management port: %d, identity=%q", health.StatusCode, health.Header.Get(guestapi.InstanceIDHeader))
+		}
+		return
+	}
 	assertRestored := func(result workloadStatus, want, detail string) {
 		t.Helper()
 		if result.State != "failed" || result.ActiveRevision != want || !result.Restored || result.Error == nil ||
@@ -458,30 +530,6 @@ func main() {
 		}
 	}()
 
-	interrupt := func(from, target, id, method string) {
-		t.Helper()
-		current := f.service
-		transport := current.http.Transport
-		current.http.Transport = workloadRoundTripper(func(req *http.Request) (*http.Response, error) {
-			if method == http.MethodPost && req.Method == method && req.URL.Path == guestapi.WorkloadSwitchPath+"/reconcile" {
-				current.cancel()
-				return nil, context.Canceled
-			}
-			res, err := transport.RoundTrip(req)
-			if err == nil && method == http.MethodPut && req.Method == method && req.URL.Path == guestapi.WorkloadSwitchPath {
-				// Lose the response before Cellbox records the Guest outcome.
-				current.cancel()
-				res.Body.Close()
-				return nil, context.Canceled
-			}
-			return res, err
-		})
-		w := httptest.NewRecorder()
-		current.Handler().ServeHTTP(w, request(t.Context(), from, target, id))
-		if current.ctx.Err() == nil {
-			t.Fatalf("fault injection missed: %d %s", w.Code, w.Body)
-		}
-	}
 	interrupt(gated, normal, "before-commit", http.MethodPut)
 	running("normal")
 	assertSelected(gated)

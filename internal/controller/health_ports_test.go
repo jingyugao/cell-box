@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -29,6 +30,7 @@ type portHealthRuntime struct {
 	healthCalls int
 	healthPorts []int
 	listening   []int
+	guestHealth error
 }
 
 func (f *portHealthRuntime) CheckPortsListening(_ context.Context, w *api.ResumablePod, p *core.Pod) (*api.Execution, error) {
@@ -52,7 +54,7 @@ func (f *portHealthRuntime) WaitPortsListening(ctx context.Context, w *api.Resum
 	}
 }
 
-func (f *portHealthRuntime) CheckHealth(_ context.Context, w *api.ResumablePod, _ *core.Pod) error {
+func (f *portHealthRuntime) CheckHealth(_ context.Context, w *api.ResumablePod, _ *core.Pod, idle bool) error {
 	f.healthCalls++
 	f.healthPorts = slices.Clone(w.Spec.WaitPorts)
 	if len(f.listening) != 0 {
@@ -60,6 +62,9 @@ func (f *portHealthRuntime) CheckHealth(_ context.Context, w *api.ResumablePod, 
 			if !slices.Contains(f.listening, port) {
 				return node.ErrPortsNotListening
 			}
+		}
+		if idle {
+			return f.guestHealth
 		}
 		return nil
 	}
@@ -110,6 +115,43 @@ func TestRunningIdleWorkloadUsesGuestHealthPort(t *testing.T) {
 	result := h.checkResource(ctx, backend, w)
 	if !slices.Equal(backend.healthPorts, w.Spec.WaitPorts) || result.err != node.ErrPortsNotListening {
 		t.Fatalf("command workload did not restore its configured checks: %v, %v", backend.healthPorts, result.err)
+	}
+	workload = boxprovider.WorkloadHealth{Generation: 4, Idle: true}
+	backend.guestHealth = node.ErrGuestUnhealthy
+	idleFailure := h.checkResource(ctx, backend, w.DeepCopy())
+	workload.Generation++
+	h.recordHealthResult(ctx, local, failures, idleFailure)
+	if failures[key].count != 0 {
+		t.Fatal("previous generation's Guest failure was counted")
+	}
+	workload.Switching = true
+	h.recordHealthResult(ctx, local, failures, h.checkResource(ctx, backend, w.DeepCopy()))
+	if failures[key].count != 0 {
+		t.Fatal("Guest failure during a switch was counted")
+	}
+	workload.Switching = false
+	h.recordHealthResult(ctx, local, failures, h.checkResource(ctx, backend, w.DeepCopy()))
+	backend.guestHealth = errors.New("Guest instance could not be confirmed")
+	h.recordHealthResult(ctx, local, failures, h.checkResource(ctx, backend, w.DeepCopy()))
+	if failures[key].count != 0 {
+		t.Fatal("unavailable observation did not clear consecutive failures")
+	}
+	backend.guestHealth = node.ErrGuestUnhealthy
+	for count := 1; count <= 3; count++ {
+		h.recordHealthResult(ctx, local, failures, h.checkResource(ctx, backend, w.DeepCopy()))
+		if err := r.Get(ctx, key, w); err != nil {
+			t.Fatal(err)
+		}
+		want := "Running"
+		if count == 3 {
+			want = "Failed"
+		}
+		if w.Status.Phase != want || failures[key].count != count {
+			t.Fatalf("Guest failure %d: phase=%s, want %s, count=%d", count, w.Status.Phase, want, failures[key].count)
+		}
+	}
+	if w.Status.Message != node.ErrGuestUnhealthy.Error() {
+		t.Fatalf("unexpected failure message: %q", w.Status.Message)
 	}
 }
 

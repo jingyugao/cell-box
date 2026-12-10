@@ -21,7 +21,7 @@ import (
 )
 
 type healthRuntime interface {
-	CheckHealth(context.Context, *api.ResumablePod, *core.Pod) error
+	CheckHealth(ctx context.Context, w *api.ResumablePod, p *core.Pod, idle bool) error
 }
 
 // HealthChecker checks running and restoring executions independently of the
@@ -141,7 +141,7 @@ func (h *HealthChecker) checkResource(ctx context.Context, backend healthRuntime
 			probe = w.DeepCopy()
 			probe.Spec.WaitPorts = []int{guestapi.Port}
 		}
-		err = backend.CheckHealth(checkCtx, probe, p)
+		err = backend.CheckHealth(checkCtx, probe, p, workload.Idle)
 	}
 	if err == nil && p == nil {
 		err = node.ErrPortsNotListening
@@ -172,24 +172,26 @@ func (h *HealthChecker) recordHealthResult(ctx context.Context, local *runtimeco
 		}
 		return
 	}
-	if errors.Is(err, node.ErrPortsNotListening) {
+	executionLost := errors.Is(err, node.ErrExecutionLost)
+	workloadFailed := errors.Is(err, node.ErrPortsNotListening) || errors.Is(err, node.ErrGuestUnhealthy)
+	if workloadFailed && !executionLost {
 		current := h.runningWorkload(ctx, w)
 		if current.Switching || current != result.workload {
 			delete(failures, key)
 			return
 		}
 	}
-	if w.Status.Phase == "Restoring" && !startupExpired && !errors.Is(err, node.ErrExecutionLost) {
+	if w.Status.Phase == "Restoring" && !startupExpired && !executionLost {
 		// Startup grace is not part of the consecutive failure count. In
 		// particular, failures recorded here must not carry into Running.
 		delete(failures, key)
-		if !errors.Is(err, node.ErrPortsNotListening) {
+		if !workloadFailed {
 			ctrl.LoggerFrom(ctx).Error(err, "cannot inspect execution health", "box", w.Name)
 		}
 		return
 	}
-	if !errors.Is(err, node.ErrExecutionLost) && !errors.Is(err, node.ErrPortsNotListening) {
-		// An unavailable CRI endpoint is not evidence that the application died.
+	if !executionLost && !workloadFailed {
+		// An unavailable observation is not evidence that the application died.
 		ctrl.LoggerFrom(ctx).Error(err, "cannot inspect execution health", "box", w.Name)
 		if w.Status.Phase != "Restoring" {
 			delete(failures, key)
@@ -204,13 +206,11 @@ func (h *HealthChecker) recordHealthResult(ctx context.Context, local *runtimeco
 	}
 	previous.count++
 	failures[key] = previous
-	if !errors.Is(err, node.ErrExecutionLost) {
-		if previous.count < 3 {
-			return
-		}
+	if !executionLost && previous.count < 3 {
+		return
 	}
 	// Optimistic status publication fences concurrent suspend/resume/deletion.
-	if errors.Is(err, node.ErrExecutionLost) && w.Status.Phase == "Running" && r.canRecoverExecution(w) {
+	if executionLost && w.Status.Phase == "Running" && r.canRecoverExecution(w) {
 		if _, updateErr := r.recoverExecution(ctx, w, err.Error()); updateErr != nil {
 			ctrl.LoggerFrom(ctx).Error(updateErr, "cannot publish execution recovery", "box", w.Name)
 		}

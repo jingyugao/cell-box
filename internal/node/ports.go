@@ -22,6 +22,7 @@ var ErrExecutionLost = errors.New("execution exited or was replaced")
 // other than this backend's. It always wraps ErrExecutionLost as well.
 var ErrForeignRuntime = errors.New("sandbox belongs to another runtime handler")
 var ErrPortsNotListening = errors.New("required ports are not listening")
+var ErrGuestUnhealthy = errors.New("Guest reported unhealthy workload")
 
 func requestedPorts(w *api.ResumablePod) []int {
 	if len(w.Spec.WaitPorts) == 0 {
@@ -233,13 +234,17 @@ func (b *Backend) CheckPortsListening(ctx context.Context, w *api.ResumablePod, 
 }
 
 // CheckHealth observes an existing execution without changing it.
-func (b *Backend) CheckHealth(ctx context.Context, w *api.ResumablePod, p *core.Pod) error {
+func (b *Backend) CheckHealth(ctx context.Context, w *api.ResumablePod, p *core.Pod, idle bool) error {
 	execution, err := b.CheckPortsListening(ctx, w, p)
 	if err != nil {
 		return err
 	}
 	if execution == nil {
 		return ErrPortsNotListening
+	}
+	if idle {
+		// The management listener survives a failed idle workload recovery.
+		return checkGuestHealth(ctx, w, execution)
 	}
 	return nil
 }
