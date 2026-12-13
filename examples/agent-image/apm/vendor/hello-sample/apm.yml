@@ -1,0 +1,5 @@
+name: hello-sample
+version: 1.0.0
+description: Hello Cellbox A
+targets: [claude, codex]
+dependencies: {}

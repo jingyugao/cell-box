@@ -1,0 +1,61 @@
+lockfile_version: '4'
+apm_version: 0.40.1
+manifest_targets:
+- claude
+- codex
+dependencies:
+- repo_url: _local/hello-sample
+  name: hello-sample
+  version: 1.0.0
+  package_type: skill_bundle
+  deployed_files:
+  - .agents/skills/hello-sample
+  - .agents/skills/hello-sample/SKILL.md
+  - .claude/skills/hello-sample
+  - .claude/skills/hello-sample/SKILL.md
+  deployed_file_hashes:
+    .agents/skills/hello-sample/SKILL.md: sha256:db55ba046e337f82963fa4df4820fb822eb7e7c3bf34ac8706c0392ea108ad92
+    .claude/skills/hello-sample/SKILL.md: sha256:db55ba046e337f82963fa4df4820fb822eb7e7c3bf34ac8706c0392ea108ad92
+  source: local
+  local_path: ./vendor/hello-sample
+  content_hash: sha256:6c3a47ab6d70df63c176f06de3a5f2b894fc8b42bbe7ccc44a46b657e5da96c8
+  package_targets:
+  - claude
+  - codex
+deployments:
+- kind: project-relative
+  target: claude
+  value: .claude/skills/hello-sample
+  runtime: null
+  scope: project
+  owners:
+  - ./vendor/hello-sample
+  active_owner: ./vendor/hello-sample
+  content_hash: null
+- kind: project-relative
+  target: claude
+  value: .claude/skills/hello-sample/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - ./vendor/hello-sample
+  active_owner: ./vendor/hello-sample
+  content_hash: sha256:db55ba046e337f82963fa4df4820fb822eb7e7c3bf34ac8706c0392ea108ad92
+- kind: project-relative
+  target: codex
+  value: .agents/skills/hello-sample
+  runtime: null
+  scope: project
+  owners:
+  - ./vendor/hello-sample
+  active_owner: ./vendor/hello-sample
+  content_hash: null
+- kind: project-relative
+  target: codex
+  value: .agents/skills/hello-sample/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - ./vendor/hello-sample
+  active_owner: ./vendor/hello-sample
+  content_hash: sha256:db55ba046e337f82963fa4df4820fb822eb7e7c3bf34ac8706c0392ea108ad92

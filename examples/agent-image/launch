@@ -1,0 +1,56 @@
+#!/usr/bin/node
+'use strict';
+const fs = require('node:fs');
+const { join, dirname, basename, isAbsolute } = require('node:path');
+const { randomUUID } = require('node:crypto');
+const home = process.env.HOME;
+const name = 'hello-sample';
+const release = dirname(process.argv[1]);
+if (!home || !isAbsolute(home) || !isAbsolute(release)) throw Error('Absolute HOME and entry required');
+const source = join(release, 'skills', name);
+const text = fs.readFileSync(join(source, 'SKILL.md'), 'utf8');
+const version = text.match(/^description: Hello Cellbox ([AB])$/m)?.[1];
+if (!version || !text.includes('CELLBOX_HELLO_' + version)) throw Error('Invalid Skill version');
+function dir(path) {
+  try { fs.mkdirSync(path, { mode: 0o700 }); }
+  catch (error) { if (error.code !== 'EEXIST') throw error; }
+  if (!fs.lstatSync(path).isDirectory()) throw Error('Expected a plain directory: ' + path);
+  return path;
+}
+const state = dir(join(home, '.cellbox-hello-sample'));
+const owner = fs.lstatSync(state);
+if (owner.uid !== process.getuid() || (owner.mode & 0o077)) throw Error('Expected private state directory');
+const current = join(state, 'current');
+const old = fs.lstatSync(current, { throwIfNoEntry: false });
+if (old) {
+  const target = old.isSymbolicLink() && fs.readlinkSync(current);
+  const versions = dirname(release);
+  const revision = target && basename(dirname(dirname(target)));
+  // Do not follow the previous target. Its revision may no longer be mounted.
+  if (old.uid !== process.getuid() || basename(versions) !== 'versions' ||
+      !/^[a-f0-9]{64}$/.test(revision) || target !== join(versions, revision, 'skills', name))
+    throw Error('Unexpected private pointer');
+}
+const clients = ['.agents', '.claude'].map(client =>
+  join(dir(join(dir(join(home, client)), 'skills')), name));
+for (const dest of clients) {
+  try { fs.symlinkSync(current, dest); }
+  catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    if (!fs.lstatSync(dest).isSymbolicLink() || fs.readlinkSync(dest) !== current)
+      console.log('Preserved personal Skill:', dest);
+  }
+}
+// Only the private pointer changes. Client entries are never replaced or removed.
+const pending = join(state, randomUUID());
+fs.symlinkSync(source, pending);
+try {
+  fs.renameSync(pending, current);
+} finally {
+  if (fs.lstatSync(pending, { throwIfNoEntry: false })) fs.unlinkSync(pending);
+}
+if (fs.readFileSync(join(current, 'SKILL.md'), 'utf8') !== text) throw Error('Skill readback failed');
+const ready = process.env.CELLBOX_WORKLOAD_READY_FILE;
+if (ready) fs.writeFileSync(ready, version + '\n', { flag: 'wx', mode: 0o600 });
+console.log('CELLBOX_HELLO_' + version, release);
+setInterval(() => {}, 3600000);

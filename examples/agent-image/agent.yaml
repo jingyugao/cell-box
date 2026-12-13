@@ -1,0 +1,6 @@
+apiVersion: agents.cellbox.io/v1alpha2
+kind: AgentConfiguration
+metadata:
+  name: hello-sample
+spec:
+  cmd: [launch]
