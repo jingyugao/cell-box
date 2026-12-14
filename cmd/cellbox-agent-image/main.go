@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -70,7 +71,48 @@ func parseTarget(value string) (name.Digest, error) {
 	return ref, nil
 }
 
+// Resolve existing parents before creating anything. A scratch directory
+// under the release would otherwise include its own growing archive.
+func checkDestinations(args []string) error {
+	resolve := func(dir string) (string, error) {
+		real, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return "", err
+		}
+		return filepath.Abs(real)
+	}
+	source, err := resolve(args[1])
+	if err != nil {
+		return err
+	}
+	dirs := []string{os.TempDir()}
+	if args[0] == "build" && len(args) == 3 {
+		parent, _ := filepath.Split(args[2])
+		if parent == "" {
+			parent = "."
+		}
+		dirs = append(dirs, parent)
+	}
+	for _, dir := range dirs {
+		dest, err := resolve(dir)
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(source, dest)
+		if err != nil {
+			return err
+		}
+		if filepath.IsLocal(rel) {
+			return errors.New("TMPDIR and OCI layout must be outside the release directory")
+		}
+	}
+	return nil
+}
+
 func build(ctx context.Context, args []string) (any, error) {
+	if err := checkDestinations(args); err != nil {
+		return nil, err
+	}
 	dir, err := os.MkdirTemp("", "cellbox-agent-image-")
 	if err != nil {
 		return nil, err

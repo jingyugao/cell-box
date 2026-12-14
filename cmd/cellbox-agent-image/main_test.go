@@ -121,3 +121,34 @@ func TestVerifyImportAndWorkloadReadback(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildKeepsSourceClean(t *testing.T) {
+	root := t.TempDir()
+	src := root + "/release"
+	if err := os.Mkdir(src, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(src+"/agent.yaml", []byte("apiVersion: agents.cellbox.io/v1alpha2\nkind: AgentConfiguration\nmetadata: {name: demo}\nspec: {cmd: [start]}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(src+"/start", []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	alias := root + "/alias"
+	if err := os.Symlink(src, alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, out := range []string{src + "/out", alias + "/layout"} {
+		if _, err := run(t.Context(), []string{"build", src, out}); err == nil {
+			t.Fatalf("allowed nested output %s", out)
+		}
+	}
+	t.Setenv("TMPDIR", alias)
+	if _, err := run(t.Context(), []string{"build", src}); err == nil || !strings.Contains(err.Error(), "outside") {
+		t.Fatalf("nested scratch: %v", err)
+	}
+	entries, err := os.ReadDir(src)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("source polluted: %v %v", entries, err)
+	}
+}
