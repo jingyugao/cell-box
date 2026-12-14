@@ -102,10 +102,17 @@ func (v volumeRecord) spec() boxprovider.VolumeSpec {
 	return boxprovider.VolumeSpec{UID: v.UID, NodeName: v.Volume.NodeName, Namespace: v.Namespace, Agent: v.Agent}
 }
 
-func newVolume(id, owner, client string, p Profile) volumeRecord {
+func (s *Service) volumeUID(provider string) string {
+	if provider == "resumable-k8s-pod" && s.config.HomeStoreID != "" {
+		return randomID("vol-x" + s.config.HomeStoreID + "-")
+	}
+	return randomID("vol-")
+}
+
+func (s *Service) newVolume(id, owner, client string, p Profile) volumeRecord {
 	return volumeRecord{Volume: Volume{ID: id, OwnerKey: owner, ProfileID: p.ID,
 		NodeName: p.NodeName, Phase: "creating", Version: 1, CreatedAt: time.Now().UTC()},
-		UID: randomID("vol-"), ClientID: client, Provider: p.Provider, Namespace: p.Namespace, Agent: p.Guest.Agent}
+		UID: s.volumeUID(p.Provider), ClientID: client, Provider: p.Provider, Namespace: p.Namespace, Agent: p.Guest.Agent}
 }
 
 func (s *Service) volumeProvider(p Profile) (boxprovider.VolumeProvider, error) {
@@ -134,7 +141,7 @@ func (s *Service) createVolume(client string, input createVolumeRequest) (Operat
 	if err != nil {
 		return Operation{}, err
 	}
-	v := newVolume(input.ID, input.OwnerKey, client, p)
+	v := s.newVolume(input.ID, input.OwnerKey, client, p)
 	op, err := s.prepareOperation(client, "volume-create", "volume:"+input.ID, func(tx *storeTx, op *Operation) error {
 		op.TargetID = input.ID
 		if err := tx.reserveID("volumes", input.ID, client); err != nil {
@@ -331,7 +338,7 @@ func (s *Service) resolveBoxVolume(tx *storeTx, b *boxRecord, id string, automat
 		if err := tx.reserveID("volumes", id, b.ClientID); err != nil {
 			return v, err
 		}
-		v = newVolume(id, b.Box.OwnerKey, b.ClientID, b.Profile)
+		v = s.newVolume(id, b.Box.OwnerKey, b.ClientID, b.Profile)
 		return v, tx.PutVolume(v)
 	}
 	var err error
@@ -416,7 +423,7 @@ func (s *Service) registerLegacyVolume(tx *storeTx, b *boxRecord) error {
 	if err := tx.reserveID("volumes", id, b.ClientID); err != nil {
 		return err
 	}
-	v := newVolume(id, b.Box.OwnerKey, b.ClientID, b.Profile)
+	v := s.newVolume(id, b.Box.OwnerKey, b.ClientID, b.Profile)
 	v.UID = b.Handle.ID
 	b.Box.HomeVolumeID = id
 	return tx.PutVolume(v)

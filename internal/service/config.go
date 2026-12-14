@@ -35,6 +35,15 @@ func LoadConfig(r io.Reader, nodeBase string) (Config, error) {
 	return c, c.Validate()
 }
 func (c *Config) Validate() error {
+	if c.HomeStoreID != "" {
+		base := c.NodeBase
+		if base == "" {
+			base = homevolume.DefaultBase
+		}
+		if err := homevolume.ValidateExternalStore(base, c.HomeStoreID); err != nil {
+			return err
+		}
+	}
 	if err := c.VolumeBackups.Validate(); err != nil {
 		return err
 	}

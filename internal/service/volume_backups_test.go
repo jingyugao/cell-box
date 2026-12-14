@@ -166,6 +166,25 @@ func TestVolumeBackupRejectsRunningSharedBoxAndSerializesOnlyItsVolume(t *testin
 func TestVolumeRestoreAfterSourceDeletionCreatesOnlyNewVolume(t *testing.T) {
 	f, provider := volumeFixture(t)
 	volume := createTestVolume(t, f, "deleted-source")
+	// The source predates the default change. Both fresh and restored volumes
+	// must use the new store without moving the old volume.
+	store := filepath.Join(provider.base, "home-store")
+	if err := os.Mkdir(store, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(store, ".store-id"), []byte("0123456789abcdef"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.service.config.HomeStoreID = "0123456789abcdef"
+	fresh := createTestVolume(t, f, "fresh-disk")
+	record, err := f.service.store.VolumeRecord("client-a", fresh.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path, err := homevolume.Path(provider.base, record.UID); err != nil || path != filepath.Join(store, record.UID, "data") {
+		t.Fatalf("new volume path %q: %v", path, err)
+	}
+
 	deleteOp, err := f.service.deleteVolume("client-a", volume.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -195,7 +214,14 @@ func TestVolumeRestoreAfterSourceDeletionCreatesOnlyNewVolume(t *testing.T) {
 	if source.Volume.Phase != "deleted" || source.Volume.OperationID != "" || candidate.Volume.Phase != "available" || source.UID == candidate.UID {
 		t.Fatalf("restore changed the source or reused its identity: %+v %+v", source, candidate)
 	}
+	f.service.config.HomeStoreID = ""
 	root, _ := homevolume.Path(provider.base, candidate.UID)
+	if root != filepath.Join(store, candidate.UID, "data") {
+		t.Fatal("restore did not persist the selected store")
+	}
+	if _, err := homevolume.Verify(provider.base, candidate.UID, "test-node", homevolume.VolumeSpecHash, ""); err != nil {
+		t.Fatal(err)
+	}
 	value, err := os.ReadFile(filepath.Join(root, "restored"))
 	if err != nil || string(value) != "from S3" {
 		t.Fatalf("restore did not write new disk: %q %v", value, err)

@@ -71,6 +71,11 @@ func RemoveVolume(base, volumeUID, node string) error {
 	}
 	unlock, err := lockOwner(base, volumeUID, false)
 	if errors.Is(err, fs.ErrNotExist) {
+		if externalUID.MatchString(volumeUID) {
+			if _, err := os.Lstat(dir); !errors.Is(err, fs.ErrNotExist) {
+				return errors.New("cannot remove external volume without its lock")
+			}
+		}
 		return nil
 	}
 	if err != nil {
@@ -138,7 +143,7 @@ func PromoteLegacy(base, owner, node, spec string) error {
 	// Older layouts may have the data directory but no lock directory. Create
 	// the lock directory before taking the owner lock so promotion is atomic
 	// with respect to all normal HOME operations.
-	if err := ensureLockDir(base, true); err != nil {
+	if err := ensureLockDir(homes, true); err != nil {
 		return err
 	}
 	unlock, err := lockOwner(base, owner, true)
@@ -239,6 +244,51 @@ type initializingIdentity struct {
 	SpecHash string `json:"specHash"`
 }
 
+// New independent volumes may pin a separately mounted store. Its identifier
+// travels with the internal UID through the existing tickets and checkpoints.
+// Neither the public volume ID nor the current default selects an existing disk.
+var externalUID = regexp.MustCompile(`^vol-x([0-9a-f]{16})-[0-9a-f]{32}$`)
+var storeID = regexp.MustCompile(`^[0-9a-f]{16}$`)
+
+func validateStore(base, id string) error {
+	if !storeID.MatchString(id) {
+		return errors.New("home store ID must be 16 lowercase hex digits")
+	}
+	root := filepath.Join(base, "home-store")
+	if err := checkPathNoSymlink(base, root); err != nil {
+		return fmt.Errorf("home store unavailable: %v", err)
+	}
+	if err := ensurePrivateDir(root, false); err != nil {
+		return fmt.Errorf("invalid home store: %v", err)
+	}
+	var st syscall.Stat_t
+	if err := syscall.Stat(root, &st); err != nil || st.Uid != uint32(os.Geteuid()) {
+		return errors.New("untrusted home store owner")
+	}
+	marker := filepath.Join(root, ".store-id")
+	info, err := os.Lstat(marker)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 17 || info.Mode().Perm()&0022 != 0 || info.Sys().(*syscall.Stat_t).Uid != st.Uid {
+		return errors.New("missing or invalid home store marker")
+	}
+	value, err := os.ReadFile(marker)
+	if err != nil || strings.TrimSuffix(string(value), "\n") != id {
+		return errors.New("home store identity mismatch")
+	}
+	return nil
+}
+
+// ValidateExternalStore checks the configured mount before accepting new volumes.
+func ValidateExternalStore(base, id string) error {
+	if err := validateStore(base, id); err != nil {
+		return err
+	}
+	var parent, store syscall.Stat_t
+	if syscall.Stat(base, &parent) != nil || syscall.Stat(filepath.Join(base, "home-store"), &store) != nil || parent.Dev == store.Dev {
+		return errors.New("home store must be mounted on a separate filesystem")
+	}
+	return nil
+}
+
 // Path returns the data directory for an owner after validating the owner key.
 func Path(base, owner string) (string, error) {
 	if !validOwner(owner) {
@@ -250,6 +300,9 @@ func Path(base, owner string) (string, error) {
 	if !filepath.IsAbs(filepath.Clean(base)) {
 		return "", errors.New("home base must be an absolute path")
 	}
+	if externalUID.MatchString(owner) {
+		return filepath.Join(base, "home-store", owner, "data"), nil
+	}
 	return filepath.Join(base, "homes", owner, "data"), nil
 }
 
@@ -259,6 +312,11 @@ func paths(base, owner string) (homes, dir, data string, err error) {
 	data, err = Path(base, owner)
 	if err != nil {
 		return
+	}
+	if match := externalUID.FindStringSubmatch(owner); match != nil {
+		if err = validateStore(base, match[1]); err != nil {
+			return
+		}
 	}
 	dir = filepath.Dir(data)
 	homes = filepath.Dir(dir)
@@ -279,10 +337,10 @@ func Prepare(base, owner, node, spec string, initialize bool) (Identity, error) 
 		if err := mkdirPrivatePath(base); err != nil {
 			return Identity{}, err
 		}
-		if err := ensurePrivateDir(homes, true); err != nil {
+		if err := ensurePrivateDir(homes, !externalUID.MatchString(owner)); err != nil {
 			return Identity{}, err
 		}
-		if err := ensureLockDir(base, true); err != nil {
+		if err := ensureLockDir(homes, true); err != nil {
 			return Identity{}, err
 		}
 	} else if err := ensurePrivateDir(homes, false); err != nil {
@@ -365,7 +423,10 @@ func VerifyExecution(base, owner, spec, id, pod string) error {
 	if _, err := Verify(base, owner, "", spec, id); err != nil {
 		return err
 	}
-	_, dir, _, _ := paths(base, owner)
+	_, dir, _, err := paths(base, owner)
+	if err != nil {
+		return err
+	}
 	state, err := readState(filepath.Join(dir, stateName))
 	if err != nil {
 		return err
@@ -414,7 +475,10 @@ func Checkpoint(base, owner, id, pod, snapshot string) error {
 	if _, err := Verify(base, owner, "", "", id); err != nil {
 		return err
 	}
-	_, dir, data, _ := paths(base, owner)
+	_, dir, data, err := paths(base, owner)
+	if err != nil {
+		return err
+	}
 	state, err := readState(filepath.Join(dir, stateName))
 	if err != nil {
 		return err
@@ -446,7 +510,10 @@ func ValidateCheckpoint(base, owner, id, snapshot string) error {
 	if _, err := Verify(base, owner, "", "", id); err != nil {
 		return err
 	}
-	_, dir, _, _ := paths(base, owner)
+	_, dir, _, err := paths(base, owner)
+	if err != nil {
+		return err
+	}
 	state, err := readState(filepath.Join(dir, stateName))
 	if err != nil {
 		return err
@@ -475,7 +542,10 @@ func ClaimExecution(base, owner, id, pod, snapshot string) error {
 
 // claimExecutionLocked requires the caller to hold lockOwner for owner.
 func claimExecutionLocked(base, owner, id, pod, snapshot string) error {
-	_, dir, _, _ := paths(base, owner)
+	_, dir, _, err := paths(base, owner)
+	if err != nil {
+		return err
+	}
 	state, err := readState(filepath.Join(dir, stateName))
 	if err != nil {
 		return err
@@ -863,8 +933,8 @@ func ensureOwnerDir(path string) error {
 	return nil
 }
 
-func ensureLockDir(base string, create bool) error {
-	path := filepath.Join(base, "homes", lockDir)
+func ensureLockDir(homes string, create bool) error {
+	path := filepath.Join(homes, lockDir)
 	return ensurePrivateDir(path, create)
 }
 
@@ -872,10 +942,14 @@ func lockOwner(base, owner string, create bool) (func(), error) {
 	if !validOwner(owner) {
 		return nil, fmt.Errorf("invalid home owner %q", owner)
 	}
-	if err := ensureLockDir(base, create); err != nil {
+	homes, _, _, err := paths(base, owner)
+	if err != nil {
 		return nil, err
 	}
-	path := filepath.Join(base, "homes", lockDir, owner+".lock")
+	if err := ensureLockDir(homes, create); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(homes, lockDir, owner+".lock")
 	flags := os.O_RDWR
 	if create {
 		flags |= os.O_CREATE
@@ -898,10 +972,14 @@ func lockOwnerContext(ctx context.Context, base, owner string, create bool) (fun
 	if !validOwner(owner) {
 		return nil, errors.New("invalid persistent volume owner")
 	}
-	if err := ensureLockDir(base, create); err != nil {
+	homes, _, _, err := paths(base, owner)
+	if err != nil {
 		return nil, err
 	}
-	path := filepath.Join(base, "homes", lockDir, owner+".lock")
+	if err := ensureLockDir(homes, create); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(homes, lockDir, owner+".lock")
 	f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return nil, err

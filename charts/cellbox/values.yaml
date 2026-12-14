@@ -75,6 +75,10 @@ api:
   # Volume backups use restic empty-password mode and are disabled by default.
   # Set enabled: true explicitly under api.config.volumeBackups to opt in.
   config:
+    # Optional 16-hex ID in <nodeBase>/home-store/.store-id on a private,
+    # separately mounted disk visible to both server and runsc wrapper.
+    # Selects new Kubernetes volumes only. Keep the mount for existing UIDs.
+    # homeStoreId: ""
     volumeBackups:
       enabled: false
       binary: restic

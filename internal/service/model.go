@@ -53,6 +53,8 @@ type Profile struct {
 	Guest     guestapi.Config `json:"guest"`
 }
 type Config struct {
+	// HomeStoreID selects the node's pre-mounted external store for new Kubernetes volumes only.
+	HomeStoreID          string                                               `json:"homeStoreId,omitempty"`
 	CatalogBuilder       catalog.Builder                                      `json:"-"`
 	AttachRuntimeJournal func(context.Context, *runtimecontrol.Journal) error `json:"-"`
 	NodeBase             string                                               `json:"-"`

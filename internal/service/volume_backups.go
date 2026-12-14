@@ -263,7 +263,7 @@ func (s *Service) restoreVolume(client string, input restoreVolumeRequest) (Oper
 			return err
 		}
 		candidate = source
-		candidate.UID = randomID("vol-")
+		candidate.UID = s.volumeUID(source.Provider)
 		candidate.BackupSourceState = nil
 		candidate.Volume = Volume{ID: input.ID, OwnerKey: input.OwnerKey, ProfileID: source.Volume.ProfileID,
 			NodeName: source.Volume.NodeName, Phase: "creating", Version: 1, CreatedAt: time.Now().UTC(), OperationID: op.ID}

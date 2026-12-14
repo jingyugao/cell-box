@@ -382,3 +382,76 @@ func TestRemoveOnlyRemovesValidatedOwnerAndDoesNotFollowGuestSymlink(t *testing.
 		t.Fatalf("repeated RemoveVolume should be idempotent: %v", err)
 	}
 }
+
+func TestExternalHomeRemainsPinnedAndRejectsMissingOrReplacedStore(t *testing.T) {
+	base := t.TempDir()
+	const uid = "vol-x0123456789abcdef-0123456789abcdef0123456789abcdef"
+	root := filepath.Join(base, "home-store")
+	marker := filepath.Join(root, ".store-id")
+	if _, err := Prepare(base, uid, "node", VolumeSpecHash, true); err == nil {
+		t.Fatal("created a volume without its store")
+	}
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(marker, []byte("0123456789abcdef\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateExternalStore(base, "0123456789abcdef"); err == nil {
+		t.Fatal("same-device directory accepted as deployment mount")
+	}
+	id, err := Prepare(base, uid, "node", VolumeSpecHash, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WithVolume(context.Background(), base, uid, "node", func(path string) error {
+		if path != filepath.Join(root, uid, "data") {
+			t.Fatalf("unexpected path %s", path)
+		}
+		return os.WriteFile(filepath.Join(path, "test"), []byte("kept"), 0600)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(root, root+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		if err := RemoveVolume(base, uid, "node"); err == nil {
+			t.Fatal("missing store treated as successful deletion")
+		}
+		if _, err := Prepare(base, uid, "node", VolumeSpecHash, true); err == nil {
+			t.Fatal("initialized wrong disk")
+		}
+		if _, err := Verify(base, uid, "node", VolumeSpecHash, id.ID); err == nil {
+			t.Fatal("verified wrong disk")
+		}
+	}
+	check()
+	if err := os.Symlink(root+".offline", root); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if err := os.Remove(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(root+".offline", root); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(marker, []byte("fedcba9876543210"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if err := os.WriteFile(marker, []byte("0123456789abcdef"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Verify(base, uid, "node", VolumeSpecHash, id.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveVolume(base, uid, "node"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, uid)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("volume not removed")
+	}
+}
