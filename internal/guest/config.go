@@ -28,6 +28,9 @@ type compiledTool struct {
 }
 
 func validateConfig(c guestapi.Config) (map[string]compiledTool, error) {
+	if err := c.ValidateToolHomes(); err != nil {
+		return nil, err
+	}
 	if c.HarnessRevision != "" && (!guestapi.ValidReleaseDigest(c.HarnessRevision) || c.Env[guestapi.WorkloadReleasesEnv] == "" || !mountedWorkload(c)) {
 		return nil, errors.New("a pinned Harness requires a digest and a mounted workload")
 	}
@@ -125,6 +128,9 @@ func validateConfig(c guestapi.Config) (map[string]compiledTool, error) {
 			}
 		}
 		out[t.ID] = ct
+	}
+	for id := range c.ToolHomes {
+		out[id] = compiledTool{spec: guestapi.Tool{ID: id, PassThroughArgs: true}}
 	}
 	return out, nil
 }

@@ -91,6 +91,9 @@ func (c *Config) Validate() error {
 	var node, namespace string
 	for i := range c.Profiles {
 		p := &c.Profiles[i]
+		if len(p.Guest.ToolHomes) != 0 || p.Guest.ToolSubject != nil {
+			return fmt.Errorf("toolHomes and toolSubject are assigned only through tool roles")
+		}
 		if !validName.MatchString(p.ID) || profiles[p.ID] {
 			return fmt.Errorf("invalid or duplicate profile ID")
 		}

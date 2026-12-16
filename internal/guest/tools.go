@@ -134,17 +134,26 @@ func writeCredentialBatch(root string, batch guestapi.CredentialBatch, id guesta
 	return nil
 }
 
+var errToolDenied = errors.New("system tool access denied")
+
 func (s *Server) runTool(ctx context.Context, t compiledTool, req guestapi.ToolRequest) (result guestapi.ExecResult, err error) {
 	timeout, err := req.Timeout()
 	if err != nil {
 		return guestapi.ExecResult{}, err
 	}
+	if _, system := s.cfg.ToolHomes[t.spec.ID]; system {
+		launch, err := prepareSystemTool(s.cfg, t.spec.ID, req.Args)
+		if err != nil {
+			return result, err
+		}
+		return runWithGroups(ctx, s.self, launch.identity, nil, launch.argv, launch.home, launch.home, launch.env, timeout, time.Second)
+	}
 	if err := validateToolArgs(t, req.Args); err != nil {
-		return guestapi.ExecResult{}, err
+		return result, err
 	}
 	executable, err := s.toolExecutable(t.spec)
 	if err != nil {
-		return guestapi.ExecResult{}, err
+		return result, err
 	}
 	if t.spec.WorkspaceWrite {
 		workspace, statErr := os.Lstat(s.cfg.Workspace)
@@ -289,47 +298,98 @@ func (l peerListener) Accept() (net.Conn, error) {
 	}
 }
 
-func (s *Server) startToolSocket() error {
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/tools/{id}", s.toolHandler)
-	return serveToolSocket(s.cfg.Agent, mux)
+type localToolKey struct{}
+
+func localToolRequest(r *http.Request) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), localToolKey{}, true))
 }
 
-func serveToolSocket(agent guestapi.Identity, handler http.Handler) error {
-	if err := os.Remove(toolSocket); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: toolSocket, Net: "unix"})
+func (s *Server) startToolSocket() error {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/tools/{id}", func(w http.ResponseWriter, r *http.Request) { s.toolHandler(w, localToolRequest(r)) })
+	return serveToolSocket(s.cfg, mux)
+}
+
+func serveToolSocket(cfg guestapi.Config, handler *http.ServeMux) error {
+	agent := cfg.Agent
+	// Only the UID-checked socket exposes discovery. Recheck the current
+	// policy against the mounted snapshot, just as runTool does.
+	handler.HandleFunc("GET /v1/tools", func(w http.ResponseWriter, r *http.Request) {
+		ids := []string{}
+		if cfg.ToolSubject != nil {
+			_, allowed, err := guestapi.ResolveToolRoles(guestapi.ToolPolicyDir, *cfg.ToolSubject, false)
+			if err != nil {
+				http.Error(w, "tool policy unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			for id, h := range cfg.ToolHomes {
+				if allowed.Allows(h) {
+					ids = append(ids, id)
+				}
+			}
+			sort.Strings(ids)
+		}
+		writeJSON(w, http.StatusOK, ids)
+	})
+	l, err := listenToolSocket("unix", toolSocket, agent.UID)
 	if err != nil {
 		return err
 	}
-	if err := os.Chown(toolSocket, int(agent.UID), int(agent.GID)); err != nil {
-		l.Close()
-		return err
-	}
-	if err := os.Chmod(toolSocket, 0600); err != nil {
-		l.Close()
-		return err
-	}
 	go func() {
-		_ = (&http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}).Serve(peerListener{l, agent.UID})
+		_ = (&http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}).Serve(l)
 	}()
 	return nil
+}
+
+func listenToolSocket(network, path string, uid uint32) (peerListener, error) {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return peerListener{}, err
+	}
+	l, err := net.ListenUnix(network, &net.UnixAddr{Name: path, Net: network})
+	if err != nil {
+		return peerListener{}, err
+	}
+	if err := os.Chown(path, int(uid), -1); err != nil {
+		l.Close()
+		return peerListener{}, err
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		l.Close()
+		return peerListener{}, err
+	}
+	return peerListener{l, uid}, nil
+}
+
+func ListSystemTools() ([]string, error) {
+	client := &http.Client{Transport: unixTransport(toolSocket), Timeout: 5 * time.Second}
+	defer client.CloseIdleConnections()
+	resp, err := client.Get("http://unix/v1/tools")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("cannot list system tools: %s", resp.Status)
+	}
+	var ids []string
+	if err := json.NewDecoder(resp.Body).Decode(&ids); err != nil {
+		return nil, err
+	}
+	return ids, nil
 }
 
 // ToolClient is used only from an agent process, through the peer-credential
 // checked Unix socket. It never accepts an executable path or environment.
 func ToolClient(id string, args []string) (guestapi.ExecResult, error) {
-	if !namePattern.MatchString(id) {
+	if !namePattern.MatchString(id) && !guestapi.ValidToolName(id) {
 		return guestapi.ExecResult{}, errors.New("invalid tool ID")
 	}
 	body, err := json.Marshal(guestapi.ToolRequest{Args: args})
 	if err != nil {
 		return guestapi.ExecResult{}, err
 	}
-	client := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", toolSocket)
-	}}}
+	client := &http.Client{Transport: unixTransport(toolSocket)}
+	defer client.CloseIdleConnections()
 	resp, err := client.Post("http://unix/v1/tools/"+id, "application/json", bytes.NewReader(body))
 	if err != nil {
 		return guestapi.ExecResult{}, err
@@ -344,4 +404,30 @@ func ToolClient(id string, args []string) (guestapi.ExecResult, error) {
 		return result, err
 	}
 	return result, nil
+}
+
+// Check the mounted directory, not its contents. Credential formats and
+// updates belong to the native tool. A read-only grant must be enforced by
+// the mount even if directory permissions would allow the tool to write.
+func validateCredentialHome(home string, h guestapi.CredentialHome) error {
+	fd, err := unix.Openat2(unix.AT_FDCWD, home, &unix.OpenHow{Flags: unix.O_DIRECTORY | unix.O_RDONLY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS})
+	if err != nil {
+		return fmt.Errorf("credential directory unavailable: %w", err)
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	if st.Uid != h.UID || st.Gid != h.UID || st.Mode&0777 != 0700 {
+		return errors.New("credential directory requires its dedicated owner and mode 0700")
+	}
+	var fs unix.Statfs_t
+	if err := unix.Fstatfs(fd, &fs); err != nil {
+		return err
+	}
+	if (fs.Flags&unix.ST_RDONLY != 0) == h.Writable {
+		return errors.New("credential directory mount mode does not match grant")
+	}
+	return nil
 }

@@ -53,6 +53,7 @@ type Profile struct {
 	Guest     guestapi.Config `json:"guest"`
 }
 type Config struct {
+
 	// HomeStoreID selects the node's pre-mounted external store for new Kubernetes volumes only.
 	HomeStoreID          string                                               `json:"homeStoreId,omitempty"`
 	CatalogBuilder       catalog.Builder                                      `json:"-"`
@@ -110,6 +111,8 @@ type Capabilities struct {
 	PersistentHome       bool   `json:"persistentHome,omitempty"`
 }
 type Box struct {
+	Roles           []string     `json:"roles,omitempty"`
+	SystemTools     []string     `json:"systemTools,omitempty"`
 	HTTPService     *HTTPService `json:"httpService,omitempty"`
 	Mounts          []Mount      `json:"mounts,omitempty"`
 	HomeVolumeID    string       `json:"homeVolumeId,omitempty"`

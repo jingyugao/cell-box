@@ -254,6 +254,14 @@ components:
     Box:
       additionalProperties: false
       properties:
+        roles:
+          type: array
+          items: {type: string}
+          description: Tool roles selected at creation.
+        systemTools:
+          type: array
+          items: {type: string}
+          description: System tools admitted at creation. Current policy may revoke access.
         httpService:
           $ref: '#/components/schemas/HTTPService'
         capabilities:
@@ -512,6 +520,10 @@ components:
       - required: [templateId]
       - required: [revisionId]
       properties:
+        roles:
+          type: array
+          items: {type: string}
+          description: Select only roles allowed by the operator for this client, Box ID and revision. Omit to use the binding default or pass an empty array to opt out.
         httpService:
           $ref: '#/components/schemas/HTTPService'
         staged:
@@ -836,6 +848,10 @@ components:
       - required: [revisionId]
       description: Restore the archive into a new empty staged Kubernetes sandbox using its template or revision image and runtime configuration. The caller provisions credentials and explicitly activates it. A failed restore candidate is terminal and should be destroyed. Restore always creates a new HOME volume; homeVolumeId and mounts are not accepted. Docker returns UNSUPPORTED_CAPABILITY.
       properties:
+        roles:
+          type: array
+          items: {type: string}
+          description: Select only roles allowed by the operator for this client, Box ID and revision. Omit to use the binding default or pass an empty array to opt out.
         id:
           type: string
           minLength: 1
@@ -1902,10 +1918,10 @@ paths:
       summary: Write workspace bytes with agent ownership
   /v1/boxes/{id}/tools/{tool}:
     post:
-      description: Kubernetes only. Docker returns UNSUPPORTED_CAPABILITY. Arguments
-        are validated against full-match patterns. Tool definitions are server profile
-        configuration; arbitrary debug commands are forbidden. Tool execution may
-        have side effects and has no idempotency or replay guarantee.
+      description: Kubernetes only. Docker returns UNSUPPORTED_CAPABILITY. System tools
+        require a current role grant and use a dedicated identity and HOME.
+        Profile launchers retain their configured argument rules. Tool execution
+        may have side effects and has no idempotency or replay guarantee.
       operationId: runTool
       parameters:
       - in: path
@@ -1933,7 +1949,7 @@ paths:
           description: Success
         default:
           $ref: '#/components/responses/Error'
-      summary: Run an immutable admitted tool as debug
+      summary: Run an admitted tool under its assigned identity
   /v1/boxes/{id}:activate:
     post:
       requestBody:

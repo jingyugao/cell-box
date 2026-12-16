@@ -242,7 +242,7 @@ func profileCapabilities(p Profile) Capabilities {
 		if p.PersistentHome {
 			c.Archives = "stopped-workspace"
 		}
-		c.ProtectedTools = len(p.Guest.Tools) > 0
+		c.ProtectedTools = len(p.Guest.Tools) > 0 || len(p.Guest.ToolHomes) > 0
 		c.CredentialBatch = true
 		c.RootDebug = p.Guest.Debug.UID == 0 && p.Guest.Debug.GID == 0
 		c.MountedGuest = p.GuestBinaryHostPath != ""
@@ -862,6 +862,9 @@ func (s *Service) provision(ctx context.Context, id string) (Box, error) {
 	if err != nil {
 		return Box{}, err
 	}
+	if err := s.checkCredentialHomes(b); err != nil {
+		return Box{}, err
+	}
 	if err := s.ensureWorkloadSelector(ctx, b); err != nil {
 		return Box{}, err
 	}
@@ -901,6 +904,8 @@ func (s *Service) provision(ctx context.Context, id string) (Box, error) {
 }
 
 type createRequest struct {
+	// Omit for the operator default. An explicit empty list opts out.
+	Roles        []string     `json:"roles,omitzero"`
 	HTTPService  *HTTPService `json:"httpService,omitempty"`
 	Mounts       []Mount      `json:"mounts,omitempty"`
 	ID           string       `json:"id,omitempty"`
@@ -966,10 +971,29 @@ func (s *Service) create(client string, input createRequest, archiveID string, a
 			return Operation{}, apiError("UNSUPPORTED_CAPABILITY", "Restore requires provider workspace archive support")
 		}
 	}
-	kind := "create"
+	id := input.ID
+	kind, phase := "create", "creating"
 	if archiveID != "" {
-		kind = "restore"
+		kind, phase = "restore", "restoring"
 	}
+	initial := boxRecord{Box: Box{HTTPService: input.HTTPService, ID: id, TemplateID: tmpl.Template.ID, RevisionID: tmpl.RevisionID, TemplateName: tmpl.Template.Name, TemplateVersion: tmpl.Template.Version,
+		OwnerKey: input.OwnerKey, ProfileID: profile.ID, Phase: phase, Version: 1, Image: profile.Image, Workspace: profile.Guest.Workspace,
+		HarnessRevision: profile.Guest.HarnessRevision, Capabilities: profileCapabilities(profile), CreatedAt: time.Now().UTC()},
+		ClientID: client, Profile: profile, Staged: archiveID != "" || input.Staged, RestoreComplete: input.Staged && archiveID == "", RestoreArchiveID: archiveID, AcceptImageChange: acceptImageChange}
+	if profile.Provider == "resumable-k8s-pod" || profile.Provider == "local-runsc" {
+		initial.GuestIdentity = randomID("guest-")
+	}
+	if err := s.admitToolRoles(&initial, input.Roles); err != nil {
+		return Operation{}, err
+	}
+	if len(initial.Profile.Guest.ToolHomes) > 0 {
+		for _, m := range input.Mounts {
+			if m.MountPath != "/home/agent" && !strings.HasPrefix(m.MountPath, "/home/agent/") {
+				return Operation{}, apiError("INVALID_REQUEST", "Credentialed Boxes only allow data mounts under /home/agent")
+			}
+		}
+	}
+
 	var source Archive
 	op, err := s.prepareOperation(client, kind, "", func(tx *storeTx, op *Operation) error {
 		if err := tx.reserveID("boxes", input.ID, client); err != nil {
@@ -991,22 +1015,12 @@ func (s *Service) create(client string, input createRequest, archiveID string, a
 				return apiError("ARCHIVE_INCOMPATIBLE", "Archive image differs from target image")
 			}
 		}
-		id := input.ID
 		op.TargetID = id
 		if archiveID != "" {
 			op.Result = map[string]string{"archiveId": archiveID}
 		}
-		phase := "creating"
-		if archiveID != "" {
-			phase = "restoring"
-		}
-		b := boxRecord{Box: Box{HTTPService: input.HTTPService, ID: id, TemplateID: tmpl.Template.ID, RevisionID: tmpl.RevisionID, TemplateName: tmpl.Template.Name, TemplateVersion: tmpl.Template.Version,
-			OwnerKey: input.OwnerKey, ProfileID: profile.ID, Phase: phase, Version: 1, Image: profile.Image, Workspace: profile.Guest.Workspace,
-			HarnessRevision: profile.Guest.HarnessRevision, Capabilities: profileCapabilities(profile), OperationID: op.ID, CreatedAt: time.Now().UTC()},
-			ClientID: client, Profile: profile, Staged: archiveID != "" || input.Staged, RestoreComplete: input.Staged && archiveID == "", RestoreArchiveID: archiveID, AcceptImageChange: acceptImageChange}
-		if profile.Provider == "resumable-k8s-pod" || profile.Provider == "local-runsc" {
-			b.GuestIdentity = randomID("guest-")
-		}
+		b := initial
+		b.Box.OperationID = op.ID
 		if err := s.admitBoxMounts(tx, &b, input.Mounts, input.HomeVolumeID); err != nil {
 			return err
 		}
@@ -1096,6 +1110,9 @@ func (s *Service) actionWithCheck(ctx context.Context, client, id, action string
 			return err
 		}
 		if action == "resume" || action == "activate" {
+			if err := s.checkCredentialHomes(b); err != nil {
+				return err
+			}
 			if err := requireAvailableBoxVolumes(tx, b); err != nil {
 				return err
 			}

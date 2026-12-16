@@ -242,7 +242,15 @@ func (s *Server) execHandler(w http.ResponseWriter, r *http.Request) {
 func (s *Server) toolHandler(w http.ResponseWriter, r *http.Request) {
 	s.beginCommand()
 	defer s.endCommand()
-	t, ok := s.tools[r.PathValue("id")]
+	id := r.PathValue("id")
+	t, ok := s.tools[id]
+	var exitCode *int
+	started := time.Now()
+	source := "api"
+	if r.Context().Value(localToolKey{}) == true {
+		source = "socket"
+	}
+	defer func() { auditTool(s.cfg.ToolSubject, id, source, started, exitCode) }()
 	if !ok {
 		http.NotFound(w, r)
 		return
@@ -252,10 +260,15 @@ func (s *Server) toolHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := s.runTool(r.Context(), t, req)
+	if errors.Is(err, errToolDenied) {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
 	if err != nil {
 		http.Error(w, err.Error(), 400)
 		return
 	}
+	exitCode = &result.ExitCode
 	writeJSON(w, 200, result)
 }
 
@@ -416,6 +429,9 @@ func (s *Server) Activate() error {
 }
 
 func (s *Server) ListenAndServe() error {
+	if err := serveLocalTools(s.cfg, s.self, s.beginCommand, s.endCommand); err != nil {
+		return err
+	}
 	if err := s.Start(); err != nil {
 		return err
 	}

@@ -16,6 +16,7 @@ import (
 
 	api "github.com/jingyugao/cell-box/api/v1alpha1"
 	"github.com/jingyugao/cell-box/internal/boxprovider"
+	"github.com/jingyugao/cell-box/internal/guestapi"
 	"github.com/jingyugao/cell-box/internal/homevolume"
 	"github.com/jingyugao/cell-box/internal/pathguard"
 	"github.com/jingyugao/cell-box/internal/runtime"
@@ -180,6 +181,12 @@ func hostVolumes(w *api.ResumablePod, nodeBases ...string) []core.Volume {
 		nodeBase = nodeBases[0]
 	}
 	volumes := debugHostVolumes(w)
+	// Mount individual subdirectories only. Missing credentials must not create empty directories.
+	if homes, _ := guestapi.CredentialMounts(w.Spec.Container.Args); len(homes) > 0 {
+		directory := core.HostPathDirectory
+		volumes = append(volumes, core.Volume{Name: "tool-policy", VolumeSource: core.VolumeSource{HostPath: &core.HostPathVolumeSource{Path: path.Join(nodeBase, "tool-policy"), Type: &directory}}})
+		volumes = append(volumes, core.Volume{Name: "tool-credentials", VolumeSource: core.VolumeSource{HostPath: &core.HostPathVolumeSource{Path: path.Join(nodeBase, "credentials"), Type: &directory}}})
+	}
 	if host := w.Spec.GuestBinaryHostPath; host != "" {
 		file := core.HostPathFile
 		volumes = append(volumes, core.Volume{Name: "guest-bootstrap", VolumeSource: core.VolumeSource{HostPath: &core.HostPathVolumeSource{Path: host, Type: &file}}})
@@ -205,6 +212,13 @@ func hostVolumes(w *api.ResumablePod, nodeBases ...string) []core.Volume {
 }
 func hostMounts(w *api.ResumablePod) []core.VolumeMount {
 	mounts := debugHostMounts(w)
+	homes, _ := guestapi.CredentialMounts(w.Spec.Container.Args)
+	if len(homes) > 0 {
+		mounts = append(mounts, core.VolumeMount{Name: "tool-policy", MountPath: guestapi.ToolPolicyDir, ReadOnly: true})
+	}
+	for _, h := range homes {
+		mounts = append(mounts, core.VolumeMount{Name: "tool-credentials", SubPath: h.Name, MountPath: path.Join(guestapi.CredentialRoot, h.Name), ReadOnly: !h.Writable})
+	}
 	if w.Spec.GuestBinaryHostPath != "" {
 		mounts = append(mounts, core.VolumeMount{Name: "guest-bootstrap", MountPath: api.GuestBinaryMountPath, ReadOnly: true})
 	}
@@ -255,6 +269,17 @@ func validate(w *api.ResumablePod, nodeBases ...string) error {
 		nodeBase = nodeBases[0]
 	}
 	c := w.Spec.Container
+	homes, err := guestapi.CredentialMounts(c.Args)
+	if err != nil {
+		return err
+	}
+	if len(homes) > 0 {
+		for _, m := range w.Spec.Mounts {
+			if m.MountPath != "/home/agent" && !strings.HasPrefix(m.MountPath, "/home/agent/") {
+				return fmt.Errorf("credentialed Boxes only allow data mounts under /home/agent")
+			}
+		}
+	}
 	if w.Spec.PersistentHome {
 		owner := string(w.UID)
 		if w.Spec.HomeVolumeUID != "" {

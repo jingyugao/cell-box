@@ -13,6 +13,8 @@ import (
 
 // CreateOptions selects a fixed revision, or the current stable revision of a template.
 type CreateOptions struct {
+	// Omit for the operator default. An explicit empty list opts out.
+	Roles        *[]string    `json:"roles,omitempty"`
 	HTTPService  *HTTPService `json:"httpService,omitempty"`
 	ID           string       `json:"id,omitempty"`
 	RevisionID   string       `json:"revisionId,omitempty"`
@@ -32,6 +34,8 @@ type ResumeOptions struct {
 
 // SandboxInfo is a lifecycle snapshot. Running does not imply application health.
 type SandboxInfo struct {
+	Roles           []string     `json:"roles,omitempty"`
+	SystemTools     []string     `json:"systemTools,omitempty"`
 	HTTPService     *HTTPService `json:"httpService,omitempty"`
 	ID              string       `json:"id"`
 	OwnerKey        string       `json:"ownerKey"`

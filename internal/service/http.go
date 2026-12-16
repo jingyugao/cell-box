@@ -670,6 +670,10 @@ func (s *Service) tool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer res.Body.Close()
+	if res.StatusCode == http.StatusForbidden {
+		fail(w, apiError("FORBIDDEN", "System tool access denied"))
+		return
+	}
 	if err = guestSuccess(res); err != nil {
 		fail(w, err)
 		return

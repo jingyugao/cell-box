@@ -92,6 +92,9 @@ func ServeManaged(cfg guestapi.Config, self string, staged bool) error {
 	}
 	defer ctl.Close()
 	go (&http.Server{Handler: http.HandlerFunc(m.launch), ReadHeaderTimeout: 5 * time.Second}).Serve(ctl)
+	if err := serveLocalTools(cfg, self, func() { m.mu.Lock(); m.busy++; m.mu.Unlock() }, func() { m.mu.Lock(); m.busy--; m.mu.Unlock() }); err != nil {
+		return err
+	}
 	if err := m.reconcile(); err != nil {
 		slog.Warn("Guest release unavailable at startup", "error", err)
 		if err = m.install(self, "embedded"); err != nil {
@@ -100,7 +103,7 @@ func ServeManaged(cfg guestapi.Config, self string, staged bool) error {
 	}
 	tools := http.NewServeMux()
 	tools.HandleFunc("POST /v1/tools/{id}", func(w http.ResponseWriter, r *http.Request) { m.forward(w, r, true) })
-	if err := serveToolSocket(cfg.Agent, tools); err != nil {
+	if err := serveToolSocket(cfg, tools); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithCancel(context.Background())

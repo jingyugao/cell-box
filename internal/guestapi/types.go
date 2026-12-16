@@ -80,6 +80,10 @@ type Tool struct {
 }
 
 type Config struct {
+	// ToolHomes is resolved by the server, never supplied by a Box caller.
+	ToolSubject *ToolSubject              `json:"toolSubject,omitempty"`
+	ToolHomes   map[string]CredentialHome `json:"toolHomes,omitempty"`
+
 	Workspace  string            `json:"workspace"`
 	Agent      Identity          `json:"agent"`
 	Debug      Identity          `json:"debug"`

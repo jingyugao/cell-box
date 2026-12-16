@@ -216,6 +216,7 @@ func ServeWorker(input io.Reader) error {
 			r.Header.Del(workerBusyHeader)
 		}
 		if r.Header.Get(localToolHeader) == "1" {
+			r = localToolRequest(r)
 			r.Header.Del(localToolHeader)
 			r.Header.Set(guestapi.InstanceIDHeader, s.instanceID())
 		}

@@ -53,6 +53,24 @@ func Bootstrap(c guestapi.Config) error {
 			return err
 		}
 	}
+	if len(c.ToolHomes) > 0 {
+		info, err := os.Lstat(guestapi.ToolPolicyDir)
+		if err != nil || info.Mode().Perm() != 0700 {
+			return errors.New("tool policy directory requires mode 0700")
+		}
+		if err := checkTrustedParents(filepath.Join(guestapi.ToolPolicyDir, "policy.json"), c.Agent); err != nil {
+			return err
+		}
+	}
+	for _, h := range c.ToolHomes {
+		home := filepath.Join(guestapi.CredentialRoot, h.Name)
+		if err := checkTrustedParents(home, c.Agent); err != nil {
+			return err
+		}
+		if err := validateCredentialHome(home, h); err != nil {
+			return err
+		}
+	}
 	if c.DebugHome != "" {
 		if err := validateDebugHome(c.DebugHome, c.Debug); err != nil {
 			return err
@@ -62,6 +80,9 @@ func Bootstrap(c guestapi.Config) error {
 		return err
 	}
 	for _, t := range tools {
+		if _, ok := c.ToolHomes[t.spec.ID]; ok {
+			continue
+		}
 		// Release-native tools may have no image fallback. Validate the selected executable at invocation.
 		if releaseToolEnabled(c, t.spec.ID) {
 			continue
