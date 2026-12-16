@@ -75,49 +75,15 @@ func run(ctx context.Context, self string, id guestapi.Identity, argv []string, 
 }
 
 func runWithGroups(ctx context.Context, self string, id guestapi.Identity, groups []uint32, argv []string, dir, home string, env map[string]string, timeout, cancelGrace time.Duration) (guestapi.ExecResult, error) {
-	if len(argv) == 0 || len(argv) > 128 || !filepath.IsAbs(argv[0]) {
-		return guestapi.ExecResult{}, errors.New("argv must start with an absolute executable")
-	}
-	for _, a := range argv {
-		if strings.ContainsRune(a, 0) || len(a) > 8192 {
-			return guestapi.ExecResult{}, errors.New("invalid argument")
-		}
-	}
-	for k, v := range env {
-		if !validEnv(k, v) {
-			return guestapi.ExecResult{}, fmt.Errorf("invalid environment variable %q", k)
-		}
+	if err := validateExec(argv, env); err != nil {
+		return guestapi.ExecResult{}, err
 	}
 	if timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	cmd := exec.CommandContext(ctx, self, append([]string{"__child"}, argv...)...)
-	// A child can spawn a new process group that keeps the inherited output
-	// pipes open after the direct child exits. Bound that wait independently
-	// of the command timeout and report incomplete output below.
-	cmd.WaitDelay = time.Second
-	cmd.Dir = dir
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "LANG=C.UTF-8"}
-	for k, v := range env {
-		cmd.Env = append(cmd.Env, k+"="+v)
-	}
-	// The production supervisor runs as root: clear inherited supplementary
-	// groups before switching identity. Unprivileged local tests cannot call setgroups.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: id.UID, Gid: id.GID, Groups: groups, NoSetGroups: os.Geteuid() != 0 && len(groups) == 0}, Setpgid: true, Pdeathsig: syscall.SIGKILL}
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		if cancelGrace > 0 {
-			// A protected wrapper can terminate its own child process group on SIGTERM.
-			if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM); err == nil {
-				time.Sleep(cancelGrace)
-			}
-		}
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
+	cmd := prepareCommand(ctx, self, id, groups, argv, dir, home, env, cancelGrace)
 	var stdout, stderr boundedBuffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -155,4 +121,50 @@ func copyLimited(dst io.Writer, src io.Reader, max int64) (int64, error) {
 		return n, errors.New("content exceeds limit")
 	}
 	return n, err
+}
+
+func validateExec(argv []string, env map[string]string) error {
+	if len(argv) == 0 || len(argv) > 128 || !filepath.IsAbs(argv[0]) {
+		return errors.New("argv must start with an absolute executable")
+	}
+	for _, a := range argv {
+		if strings.ContainsRune(a, 0) || len(a) > 8192 {
+			return errors.New("invalid argument")
+		}
+	}
+	for k, v := range env {
+		if !validEnv(k, v) {
+			return fmt.Errorf("invalid environment variable %q", k)
+		}
+	}
+	return nil
+}
+
+func prepareCommand(ctx context.Context, self string, id guestapi.Identity, groups []uint32, argv []string, dir, home string, env map[string]string, cancelGrace time.Duration) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, self, append([]string{"__child"}, argv...)...)
+	// A child can spawn a new process group that keeps the inherited output
+	// pipes open after the direct child exits. Bound that wait independently
+	// of the command timeout and report incomplete output below.
+	cmd.WaitDelay = time.Second
+	cmd.Dir = dir
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "LANG=C.UTF-8"}
+	for k, v := range env {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	// The production supervisor runs as root: clear inherited supplementary
+	// groups before switching identity. Unprivileged local tests cannot call setgroups.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: id.UID, Gid: id.GID, Groups: groups, NoSetGroups: os.Geteuid() != 0 && len(groups) == 0}, Setpgid: true, Pdeathsig: syscall.SIGKILL}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		if cancelGrace > 0 {
+			// A protected wrapper can terminate its own child process group on SIGTERM.
+			if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM); err == nil {
+				time.Sleep(cancelGrace)
+			}
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	return cmd
 }

@@ -84,6 +84,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/identity", s.identityHandler)
 	mux.HandleFunc("GET /v1/ports/listening", s.portsListeningHandler)
 	mux.HandleFunc("POST /v1/exec", s.execHandler)
+	mux.HandleFunc("GET "+guestapi.ExecStreamPath, s.execStreamHandler)
 	mux.HandleFunc("GET /v1/files", s.fileHandler)
 	mux.HandleFunc("PUT /v1/files", s.fileHandler)
 	mux.HandleFunc("GET /v1/archive", s.archiveHandler)

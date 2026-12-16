@@ -6,11 +6,14 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/gorilla/websocket"
 	"github.com/jingyugao/cell-box/internal/boxprovider"
 	"github.com/jingyugao/cell-box/internal/guestapi"
+	rc "k8s.io/apimachinery/pkg/util/remotecommand"
 )
 
 // Internal product connections use their live stream as the lifecycle fence;
@@ -99,4 +102,79 @@ func (c *cancelBody) Close() error {
 		c.stop()
 	}
 	return c.ReadWriteCloser.Close()
+}
+
+// streamExec holds the same lifecycle admission as file I/O until both
+// ends of the upgrade disconnect. Only the Guest handles process data.
+func (s *Service) streamExec(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet || !websocket.IsWebSocketUpgrade(r) || r.ContentLength != 0 {
+		fail(w, apiError("INVALID_REQUEST", "WebSocket upgrade required"))
+		return
+	}
+	if len(r.Header.Values("Origin")) != 0 {
+		fail(w, apiError("FORBIDDEN", "Browser origins are not allowed"))
+		return
+	}
+	if !slices.Contains(websocket.Subprotocols(r), rc.StreamProtocolV5Name) {
+		fail(w, apiError("INVALID_REQUEST", "v5.channel.k8s.io required"))
+		return
+	}
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil || len(q["expectedGeneration"]) != 1 {
+		fail(w, apiError("INVALID_REQUEST", "Invalid exec query or missing expectedGeneration"))
+		return
+	}
+	generation, err := strconv.ParseUint(q.Get("expectedGeneration"), 10, 64)
+	q.Del("expectedGeneration")
+	if err != nil || generation == 0 {
+		fail(w, apiError("INVALID_REQUEST", "expectedGeneration must be positive"))
+		return
+	}
+	b, release, err := s.beginIO(clientID(r), r.PathValue("id"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	defer release()
+	if generation != b.Box.Generation {
+		fail(w, apiError("STALE_GENERATION", "expectedGeneration must match the current box generation"))
+		return
+	}
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stop := context.AfterFunc(s.ctx, cancel)
+	defer stop()
+	conn, err := s.connection(ctx, b)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	target, err := url.Parse(conn.URL)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	proxy := httputil.ReverseProxy{
+		Transport: streamTransport{s.http.Transport},
+		Rewrite: func(p *httputil.ProxyRequest) {
+			p.Out.URL = &url.URL{Scheme: target.Scheme, Host: target.Host, Path: guestapi.ExecStreamPath, RawQuery: q.Encode()}
+			p.Out.Host = target.Host
+			// Only forward the negotiated subprotocol and exec settings.
+			p.Out.Header = make(http.Header)
+			for _, name := range []string{"Connection", "Upgrade", "Sec-WebSocket-Key", "Sec-WebSocket-Version"} {
+				p.Out.Header.Set(name, p.In.Header.Get(name))
+			}
+			p.Out.Header.Set("Sec-WebSocket-Protocol", rc.StreamProtocolV5Name)
+			if env := p.In.Header.Get(guestapi.ExecEnvHeader); env != "" {
+				p.Out.Header.Set(guestapi.ExecEnvHeader, env)
+			}
+			if b.GuestIdentity != "" {
+				p.Out.Header.Set(guestapi.InstanceIDHeader, b.GuestIdentity)
+			}
+		},
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+			fail(w, apiError("UPSTREAM_UNAVAILABLE", "Guest exec stream is unavailable"))
+		},
+	}
+	proxy.ServeHTTP(w, r.WithContext(ctx))
 }

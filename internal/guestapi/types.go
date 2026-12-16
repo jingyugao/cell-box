@@ -10,6 +10,9 @@ import (
 	"time"
 )
 
+const ExecStreamPath = "/v1/exec/stream"
+const ExecEnvHeader = "X-Cellbox-Exec-Env"
+
 const Port = 40000
 const Binary = "/opt/cellbox/bin/cellbox-container-agent"
 const MaxCredentialBytes = 1 << 20

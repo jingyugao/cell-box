@@ -189,6 +189,7 @@ func (s *Service) Handler() http.Handler {
 		}
 		writeJSON(w, 202, op)
 	})
+	mux.HandleFunc("GET /v1/boxes/{id}/execs/stream", s.streamExec)
 	mux.HandleFunc("POST /v1/boxes/{id}/execs", func(w http.ResponseWriter, r *http.Request) {
 		var input execInput
 		if err := decode(w, r, &input); err != nil {

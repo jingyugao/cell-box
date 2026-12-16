@@ -1675,6 +1675,74 @@ paths:
               schema: {$ref: '#/components/schemas/WorkloadStatus'}
         "204": {description: Legacy workload request started or reused}
         default: {$ref: '#/components/responses/Error'}
+  /v1/boxes/{id}/execs/stream:
+    get:
+      operationId: streamExec
+      summary: Run one command using Kubernetes RemoteCommand v5
+      description: |
+        Backend HTTP/1.1 WebSocket upgrade only. Origin is rejected. A running
+        or staged Box holds lifecycle admission for the connection. Enable at
+        least one of stdin, stdout and stderr. TTY merges stderr into stdout
+        and requires stderr=false. Use stdin for sensitive input because command
+        arguments appear in the URL.
+        Binary messages start with channel 0 (stdin), 1 (stdout), 2 (stderr),
+        3 (Kubernetes Status) or 4 (TTY resize JSON with Width and Height).
+        Send bytes [255,0] to close stdin (Ctrl+D in TTY mode). Use Ctrl+C
+        in a terminal to interrupt. Each inbound message is limited to 1 MiB.
+        Drain output while writing input. Stalled streams may be terminated.
+        The final Status before normal close reports Success or Failure.
+        NonZeroExitCode includes an ExitCode cause (124 on timeout, 128 plus
+        signal number on signal termination). Disconnect cancels the process
+        group. No retention or replay. Without a final status the outcome is
+        unknown. Do not retry blindly.
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema: { type: string }
+      - in: header
+        name: Sec-WebSocket-Protocol
+        required: true
+        schema: { type: string, enum: [v5.channel.k8s.io] }
+      - in: header
+        name: X-Cellbox-Exec-Env
+        description: Base64-encoded JSON object mapping environment names to strings.
+        schema: { type: string, format: byte }
+      - in: query
+        name: expectedGeneration
+        required: true
+        schema: { type: integer, minimum: 1 }
+      - in: query
+        name: command
+        required: true
+        description: Repeat in argv order. Absolute executable first. Maximum 8192 bytes per argument.
+        style: form
+        explode: true
+        schema: { type: array, minItems: 1, maxItems: 128, items: { type: string } }
+      - in: query
+        name: stdin
+        schema: { type: boolean, default: false }
+      - in: query
+        name: stdout
+        schema: { type: boolean, default: false }
+      - in: query
+        name: stderr
+        schema: { type: boolean, default: false }
+      - in: query
+        name: tty
+        schema: { type: boolean, default: false }
+      - in: query
+        name: cwd
+        description: Workspace-relative working directory.
+        schema: { type: string }
+      - in: query
+        name: timeoutMs
+        description: Zero or omitted disables the execution deadline.
+        schema: { type: integer, minimum: 0, maximum: 300000, default: 0 }
+      responses:
+        "101": { description: WebSocket upgraded }
+        default:
+          $ref: '#/components/responses/Error'
   /v1/boxes/{id}/execs:
     post:
       description: result.execId identifies the execution. Outcome may be unknown

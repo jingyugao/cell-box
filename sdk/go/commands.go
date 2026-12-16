@@ -53,25 +53,11 @@ func (c *Commands) Start(ctx context.Context, command string, opts *CommandOptio
 }
 
 func (c *Commands) StartArgv(ctx context.Context, argv []string, opts *CommandOptions) (*Command, error) {
-	if len(argv) == 0 || len(argv) > 128 || !strings.HasPrefix(argv[0], "/") {
-		return nil, fmt.Errorf("cellbox: argv must contain 1..128 arguments starting with an absolute executable")
-	}
-	for _, arg := range argv {
-		if len(arg) > 8192 || strings.ContainsRune(arg, 0) {
-			return nil, fmt.Errorf("cellbox: invalid command argument")
-		}
-	}
 	options := CommandOptions{}
 	if opts != nil {
 		options = *opts
 	}
-	if options.Timeout < 0 || options.Timeout > 5*time.Minute || options.Timeout%time.Millisecond != 0 {
-		return nil, fmt.Errorf("cellbox: command timeout must be whole milliseconds between 1ms and 5min, or zero for the default")
-	}
-	if c.sandbox.Generation == 0 {
-		return nil, fmt.Errorf("cellbox: sandbox has no runtime generation; connect after provisioning completes")
-	}
-	path, err := resourcePath("/v1/boxes/", c.sandbox.ID)
+	path, err := c.commandPath(argv, options.Timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -108,4 +94,22 @@ func (c *Command) Wait(ctx context.Context) (*CommandResult, error) {
 		return execution.Result, &CommandExitError{Result: execution.Result}
 	}
 	return execution.Result, nil
+}
+
+func (c *Commands) commandPath(argv []string, timeout time.Duration) (string, error) {
+	if len(argv) == 0 || len(argv) > 128 || !strings.HasPrefix(argv[0], "/") {
+		return "", fmt.Errorf("cellbox: argv must contain 1..128 arguments starting with an absolute executable")
+	}
+	for _, arg := range argv {
+		if len(arg) > 8192 || strings.ContainsRune(arg, 0) {
+			return "", fmt.Errorf("cellbox: invalid command argument")
+		}
+	}
+	if timeout < 0 || timeout > 5*time.Minute || timeout%time.Millisecond != 0 {
+		return "", fmt.Errorf("cellbox: command timeout must be whole milliseconds between 1ms and 5min, or zero for the default")
+	}
+	if c.sandbox.Generation == 0 {
+		return "", fmt.Errorf("cellbox: sandbox has no runtime generation; connect after provisioning completes")
+	}
+	return resourcePath("/v1/boxes/", c.sandbox.ID)
 }

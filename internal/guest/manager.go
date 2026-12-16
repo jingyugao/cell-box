@@ -152,7 +152,7 @@ func (m *guestManager) forward(w http.ResponseWriter, r *http.Request, tool bool
 		m.change.RLock()
 		defer m.change.RUnlock()
 	}
-	busy := tool || r.Method == "POST" && (r.URL.Path == "/v1/exec" || strings.HasPrefix(r.URL.Path, "/v1/tools/")) ||
+	busy := tool || r.Method == "GET" && r.URL.Path == guestapi.ExecStreamPath || r.Method == "POST" && (r.URL.Path == "/v1/exec" || strings.HasPrefix(r.URL.Path, "/v1/tools/")) ||
 		r.Method == "PUT" && (r.URL.Path == "/v1/files" || strings.HasPrefix(r.URL.Path, "/v1/credentials"))
 	m.mu.Lock()
 	g := m.current
