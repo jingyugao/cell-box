@@ -112,6 +112,87 @@ func readPacket(c *net.UnixConn, value any) ([]*os.File, error) {
 	return files, nil
 }
 
+// StartAgentTools publishes command links and a Unix socket. The Agent
+// runs as a separate non-root UID without access to credential homes.
+func StartAgentTools(agent guestapi.Identity, config []byte) error {
+	settings, err := readAgentTools(config)
+	if err != nil {
+		return err
+	}
+	cfg := guestapi.DefaultConfig()
+	cfg.Agent = agent
+	cfg.ToolSubject, cfg.ToolHomes = settings.ToolSubject, settings.ToolHomes
+	if os.Geteuid() != 0 || cfg.Agent.UID == 0 || cfg.Agent.GID == 0 || len(cfg.ToolHomes) == 0 {
+		return errors.New("expected root supervisor, non-root agent and tool homes")
+	}
+	if err := cfg.ValidateToolHomes(); err != nil {
+		return err
+	}
+	_, grants, err := guestapi.ResolveToolRoles(guestapi.ToolPolicyDir, *cfg.ToolSubject, true)
+	if err != nil {
+		return err
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	// A writable parent would let another UID rename or replace tool homes.
+	var root unix.Stat_t
+	if err := unix.Lstat(guestapi.CredentialRoot, &root); err != nil {
+		return err
+	}
+	if root.Uid != 0 || root.Mode&unix.S_IFMT != unix.S_IFDIR || root.Mode&0022 != 0 {
+		return errors.New("credential root must be a root-owned directory without group or other write access")
+	}
+	// Kubernetes emptyDir can start world-writable. Lock it before dropping UID.
+	if err := os.Chmod("/run/cellbox", 0755); err != nil {
+		return err
+	}
+	const bin = "/run/cellbox/bin"
+	if err := os.MkdirAll(bin, 0755); err != nil {
+		return err
+	}
+	// Remove only links created by a previous instance on this shared volume.
+	entries, err := os.ReadDir(bin)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		path := bin + "/" + entry.Name()
+		if target, _ := os.Readlink(path); target == self {
+			if err := os.Remove(path); err != nil {
+				return err
+			}
+		}
+	}
+	if err := resetHTTPBindings(); err != nil {
+		return err
+	}
+	for id, home := range cfg.ToolHomes {
+		if !grants.Allows(home) {
+			return errToolDenied
+		}
+		if err := validateCredentialHome(guestapi.CredentialRoot+"/"+id, home); err != nil {
+			return err
+		}
+		if rule, ok := settings.HTTPTools[id]; ok {
+			if err := startHTTPTool(self, cfg, home, rule); err != nil {
+				return fmt.Errorf("start HTTP tool %s: %w", id, err)
+			}
+			// Never allow a native launch with an HTTP credential identity.
+			delete(cfg.ToolHomes, id)
+			continue
+		}
+		if _, err := systemToolExecutable(id); err != nil {
+			return err
+		}
+		if err := os.Symlink(self, bin+"/"+id); err != nil {
+			return err
+		}
+	}
+	return serveLocalTools(cfg, self, func() {}, func() {})
+}
+
 func serveLocalTools(cfg guestapi.Config, self string, begin, end func()) error {
 	if len(cfg.ToolHomes) == 0 {
 		return nil

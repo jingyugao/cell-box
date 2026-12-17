@@ -349,11 +349,11 @@ func listenToolSocket(network, path string, uid uint32) (peerListener, error) {
 	if err != nil {
 		return peerListener{}, err
 	}
-	if err := os.Chown(path, int(uid), -1); err != nil {
+	if err := os.Chmod(path, 0600); err != nil {
 		l.Close()
 		return peerListener{}, err
 	}
-	if err := os.Chmod(path, 0600); err != nil {
+	if err := os.Chown(path, int(uid), -1); err != nil {
 		l.Close()
 		return peerListener{}, err
 	}
@@ -410,7 +410,7 @@ func ToolClient(id string, args []string) (guestapi.ExecResult, error) {
 // updates belong to the native tool. A read-only grant must be enforced by
 // the mount even if directory permissions would allow the tool to write.
 func validateCredentialHome(home string, h guestapi.CredentialHome) error {
-	fd, err := unix.Openat2(unix.AT_FDCWD, home, &unix.OpenHow{Flags: unix.O_DIRECTORY | unix.O_RDONLY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS})
+	fd, err := unix.Openat2(unix.AT_FDCWD, home, &unix.OpenHow{Flags: unix.O_DIRECTORY | unix.O_PATH | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS})
 	if err != nil {
 		return fmt.Errorf("credential directory unavailable: %w", err)
 	}
